@@ -1,0 +1,20 @@
+name: 定制固件
+description: 上传网页请求或配置
+title: "[build] "
+labels:
+  - custom-build
+body:
+  - type: markdown
+    attributes:
+      value: |
+        新手只需上传网页“提交云编译”刚生成的 `build-request.json`，无需填写任何参数。手机端会自动在正文附带压缩请求，请勿删除正文内容。
+        已有 `.config` 或 `config.buildinfo`，请先在定制网页点“加载配置”，网页识别机型后会生成可直接提交的 JSON。
+        网页生成且带 `# device=...` 文件头的 `.config` 仍可直接上传。
+  - type: textarea
+    id: request
+    attributes:
+      label: 构建请求文件
+      description: 只上传一个网页生成文件，不要粘贴配置正文
+      placeholder: build-request-*.json
+    validations:
+      required: true

@@ -1,0 +1,87 @@
+name: 构建路由探针
+run-name: 探针 · ${{ inputs.request_branch }}@${{ inputs.request_commit }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      request_branch:
+        description: 规范的请求分支
+        required: true
+        type: string
+      request_commit:
+        description: 精确的 40 位请求提交
+        required: true
+        type: string
+      request_id:
+        description: 构建请求编号
+        required: true
+        type: string
+      issue_number:
+        description: 路由测试议题编号
+        required: true
+        type: string
+      dispatcher_run_id:
+        description: 派发器运行编号
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    name: 验证精确流程与检出
+    runs-on: ubuntu-22.04
+    timeout-minutes: 3
+    steps:
+      - name: 验证流程分支与提交
+        shell: bash
+        env:
+          REQUEST_BRANCH: ${{ inputs.request_branch }}
+          REQUEST_COMMIT: ${{ inputs.request_commit }}
+          WORKFLOW_BRANCH: ${{ github.ref_name }}
+          WORKFLOW_COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          test "$WORKFLOW_BRANCH" = "$REQUEST_BRANCH" || {
+            echo "流程分支不匹配：请求=$REQUEST_BRANCH，流程=$WORKFLOW_BRANCH" >&2
+            exit 1
+          }
+          test "$WORKFLOW_COMMIT" = "$REQUEST_COMMIT" || {
+            echo "流程提交不匹配：请求=$REQUEST_COMMIT，流程=$WORKFLOW_COMMIT" >&2
+            exit 1
+          }
+
+      - name: 检出精确请求提交
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.request_commit }}
+          fetch-depth: 1
+
+      - name: 验证检出提交
+        shell: bash
+        env:
+          REQUEST_BRANCH: ${{ inputs.request_branch }}
+          REQUEST_COMMIT: ${{ inputs.request_commit }}
+          REQUEST_ID: ${{ inputs.request_id }}
+          ISSUE_NUMBER: ${{ inputs.issue_number }}
+          DISPATCHER_RUN_ID: ${{ inputs.dispatcher_run_id }}
+        run: |
+          set -euo pipefail
+          actual="$(git rev-parse HEAD)"
+          test "$actual" = "$REQUEST_COMMIT" || {
+            echo "检出提交不匹配：请求=$REQUEST_COMMIT，实际=$actual" >&2
+            exit 1
+          }
+          {
+            echo "## 构建路由探针"
+            echo
+            echo "- 请求分支：\`$REQUEST_BRANCH\`"
+            echo "- 请求提交：\`$REQUEST_COMMIT\`"
+            echo "- 流程分支：\`${GITHUB_REF_NAME}\`"
+            echo "- 流程提交：\`${GITHUB_SHA}\`"
+            echo "- 检出提交：\`$actual\`"
+            echo "- 请求编号：\`$REQUEST_ID\`"
+            echo "- 议题：#$ISSUE_NUMBER"
+            echo "- 派发器运行编号：\`$DISPATCHER_RUN_ID\`"
+          } >> "$GITHUB_STEP_SUMMARY"

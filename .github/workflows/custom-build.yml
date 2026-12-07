@@ -1,0 +1,1080 @@
+name: 固件下载
+run-name: "${{ inputs.run_title || format('Build {0}#{1} · {2}', inputs.requester, inputs.issue_number, inputs.issue_title) }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      issue_number:
+        description: 原始构建议题编号
+        required: true
+        type: string
+      issue_title:
+        description: 原始构建议题标题快照
+        required: true
+        type: string
+      issue_body:
+        description: 原始构建议题正文快照
+        required: true
+        type: string
+      requester:
+        description: 原始构建议题作者
+        required: true
+        type: string
+      issue_created_at:
+        description: 原始构建议题创建时间
+        required: true
+        type: string
+      run_title:
+        description: 可选的预校验运行标题；旧版派发器可以省略
+        required: false
+        type: string
+      request_branch:
+        description: 网页请求的精确项目分支
+        required: true
+        type: string
+      request_commit:
+        description: 网页请求的精确项目提交
+        required: true
+        type: string
+
+env:
+  TZ: Asia/Shanghai
+
+permissions:
+  contents: read
+  actions: write
+  issues: write
+
+jobs:
+  identity:
+    name: 精确身份
+    runs-on: ubuntu-22.04
+    timeout-minutes: 2
+    outputs:
+      valid: ${{ steps.guard.outputs.valid }}
+    steps:
+      - name: 核对派发版本与原始议题
+        id: guard
+        uses: actions/github-script@v8
+        env:
+          ISSUE_NUMBER: ${{ inputs.issue_number }}
+          ISSUE_TITLE: ${{ inputs.issue_title }}
+          REQUESTER: ${{ inputs.requester }}
+          ISSUE_CREATED_AT: ${{ inputs.issue_created_at }}
+          ISSUE_BODY: ${{ inputs.issue_body }}
+          REQUEST_BRANCH: ${{ inputs.request_branch }}
+          REQUEST_COMMIT: ${{ inputs.request_commit }}
+          WORKFLOW_BRANCH: ${{ github.ref_name }}
+          WORKFLOW_COMMIT: ${{ github.sha }}
+        with:
+          script: |
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+            const issueNumber = Number(process.env.ISSUE_NUMBER);
+            const requester = process.env.REQUESTER;
+            const requestBranch = process.env.REQUEST_BRANCH;
+            const requestCommit = process.env.REQUEST_COMMIT.toLowerCase();
+            const workflowBranch = process.env.WORKFLOW_BRANCH;
+            const workflowCommit = process.env.WORKFLOW_COMMIT.toLowerCase();
+            core.setOutput('valid', 'false');
+
+            const reject = async (message) => {
+              await github.rest.issues.createComment({
+                owner, repo, issue_number: issueNumber,
+                body: `@${requester}\n\n❌ ${message}\n\n构建已阻止。`,
+              });
+              await github.rest.issues.update({
+                owner, repo, issue_number: issueNumber, state: 'closed', state_reason: 'not_planned',
+              });
+              core.setFailed(message);
+            };
+
+            if (!Number.isSafeInteger(issueNumber) || issueNumber <= 0 || !/^[A-Za-z0-9-]{1,39}$/.test(requester)) {
+              await reject('派发身份字段非法。');
+              return;
+            }
+            if (workflowBranch !== requestBranch || workflowCommit !== requestCommit) {
+              await reject(`Worker 身份与请求不一致：请求 ${requestBranch}@${requestCommit.slice(0, 12)}，流程 ${workflowBranch}@${workflowCommit.slice(0, 12)}。`);
+              return;
+            }
+            const { data: issue } = await github.rest.issues.get({ owner, repo, issue_number: issueNumber });
+            if (issue.state !== 'open') {
+              core.notice(`议题 #${issueNumber} 已关闭；Worker 不会启动。`);
+              return;
+            }
+            if (issue.user.login.toLowerCase() !== requester.toLowerCase() ||
+                issue.created_at !== process.env.ISSUE_CREATED_AT || issue.title !== process.env.ISSUE_TITLE ||
+                String(issue.body || '') !== String(process.env.ISSUE_BODY || '')) {
+              await reject('原始议题快照已变化，与派发时不再一致。');
+              return;
+            }
+            core.setOutput('valid', 'true');
+
+  admission:
+    name: 构建准入
+    needs: identity
+    if: always() && needs.identity.outputs.valid == 'true'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 3
+    outputs:
+      allowed: ${{ steps.limit.outputs.allowed }}
+      requester: ${{ steps.limit.outputs.requester }}
+    steps:
+      - name: 检出精确准入策略
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.request_commit }}
+      - name: 限制每用户活跃构建数
+        id: limit
+        uses: actions/github-script@v8
+        env:
+          REQUESTER: ${{ inputs.requester }}
+          ISSUE_NUMBER: ${{ inputs.issue_number }}
+          ISSUE_CREATED_AT: ${{ inputs.issue_created_at }}
+        with:
+          script: |
+            const { pathToFileURL } = require('node:url');
+            const { decideBuildAdmission } = await import(pathToFileURL(
+              `${process.env.GITHUB_WORKSPACE}/tools/build-admission.mjs`).href);
+            const requester = process.env.REQUESTER;
+            const isRepositoryOwner = requester.toLowerCase() === context.repo.owner.toLowerCase();
+            if (isRepositoryOwner) {
+              const decision = decideBuildAdmission({
+                isRepositoryOwner: true,
+                currentRunId: context.runId,
+                currentCreatedAt: process.env.ISSUE_CREATED_AT,
+              });
+              core.setOutput('allowed', String(decision.allowed));
+              core.setOutput('requester', requester.toLowerCase());
+              core.notice(`构建准入通过：${requester}（仓库所有者，无项目级限制）。`);
+              return;
+            }
+            const list = async (status) => (await github.rest.actions.listWorkflowRuns({
+              owner: context.repo.owner, repo: context.repo.repo,
+              workflow_id: 'custom-build.yml', status, per_page: 100,
+            })).data.workflow_runs;
+            const authorCache = new Map();
+            const issueNumberFromTitle = (title) => {
+              const value = String(title || '');
+              return Number(value.match(/#[0-9]+\//)?.[0].slice(1, -1) ||
+                value.match(/^(?:Build )?[^#]+#([0-9]+)/i)?.[1] || 0);
+            };
+            const active = [];
+            for (const run of [...await list('queued'), ...await list('in_progress')]) {
+              if (String(run.id) === String(context.runId) || run.event !== 'workflow_dispatch') continue;
+              const issueNumber = issueNumberFromTitle(run.display_title);
+              if (!Number.isSafeInteger(issueNumber) || issueNumber <= 0) continue;
+              let identity = authorCache.get(issueNumber);
+              if (!identity) {
+                try {
+                  const { data: issue } = await github.rest.issues.get({
+                    owner: context.repo.owner, repo: context.repo.repo, issue_number: issueNumber,
+                  });
+                  identity = {
+                    author: String(issue.user?.login || '').toLowerCase(),
+                    createdAt: String(issue.created_at || run.created_at),
+                  };
+                  authorCache.set(issueNumber, identity);
+                } catch (error) {
+                  core.warning(`无法解析构建议题 #${issueNumber}：${error.message}`);
+                  continue;
+                }
+              }
+              if (identity.author === requester.toLowerCase()) {
+                active.push({ id: run.id, created_at: identity.createdAt });
+              }
+            }
+            const decision = decideBuildAdmission({
+              isRepositoryOwner: false,
+              currentRunId: context.runId,
+              currentCreatedAt: process.env.ISSUE_CREATED_AT,
+              activeRuns: active,
+            });
+            core.setOutput('allowed', String(decision.allowed));
+            core.setOutput('requester', requester.toLowerCase());
+            if (decision.allowed) {
+              core.notice(`构建准入通过：${requester}，当前第 ${decision.rank + 1}/${decision.limit} 个。`);
+              return;
+            }
+            core.notice(`构建准入被拒绝：${requester} 已有 ${decision.limit} 个活跃构建。`);
+            {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner, repo: context.repo.repo,
+                issue_number: Number(process.env.ISSUE_NUMBER),
+                body: `@${requester}\n\n构建未开始\n\n你已有 ${decision.limit} 个排队中或运行中的构建。请等待其中一个完成，或在自己的构建议题中准确回复 \`/cancel\` 后再提交。`,
+              });
+              await github.rest.issues.update({
+                owner: context.repo.owner, repo: context.repo.repo,
+                issue_number: Number(process.env.ISSUE_NUMBER), state: 'closed', state_reason: 'not_planned',
+              });
+            }
+
+  build:
+    name: 构建
+    needs: admission
+    if: needs.admission.outputs.allowed == 'true'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 350
+    outputs:
+      standalone_matrix: ${{ steps.artifact_manifest.outputs.matrix }}
+      bridge_artifact_id: ${{ steps.standalone_bridge.outputs.artifact-id }}
+      build_ref: ${{ steps.req.outputs.build_ref }}
+      artifact_ref: ${{ steps.req.outputs.artifact_ref }}
+
+    steps:
+      - name: 检出精确请求提交
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.request_commit }}
+
+      - name: 核对检出提交
+        env:
+          REQUEST_COMMIT: ${{ inputs.request_commit }}
+        run: |
+          checkout_head="$(git rev-parse HEAD)"
+          echo "请求提交：$REQUEST_COMMIT"
+          echo "检出提交：$checkout_head"
+          test "$checkout_head" = "$REQUEST_COMMIT"
+          echo "精确检出已核对。"
+
+      - name: 读取附件或手机请求
+        env:
+          ISSUE_BODY: ${{ inputs.issue_body }}
+          REQUEST_MANIFEST_OUT: request-attachments.json
+          REQUEST_DIR: request-attachments
+        run: node tools/fetch-build-request.mjs
+
+      - name: 解析校验请求(白名单)
+        id: req
+        env:
+          REQUEST_MANIFEST: request-attachments.json
+          PROFILE_BASELINE_CONFIG_OUT: profile-baseline.config
+          RECONSTRUCTED_CONFIG_OUT: reconstructed.config
+          REQUEST_OVERRIDES_OUT: request-overrides.json
+          CATALOG_SYMBOL_KINDS_OUT: catalog-symbol-kinds.json
+          REQUEST_AUDIT_OUT: request-audit.json
+          ISSUE_TITLE: ${{ inputs.issue_title }}
+          ISSUE_NUMBER: ${{ inputs.issue_number }}
+          EXPECTED_REQUEST_BRANCH: ${{ inputs.request_branch }}
+          EXPECTED_REQUEST_COMMIT: ${{ inputs.request_commit }}
+        run: node tools/parse-request.mjs
+
+      - name: 回评议题，构建已开始
+        uses: actions/github-script@v8
+        env:
+          ISSUE_NUMBER: ${{ inputs.issue_number }}
+          REQUESTER: ${{ inputs.requester }}
+        with:
+          script: |
+            const url = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+            await github.rest.issues.createComment({
+              owner: context.repo.owner, repo: context.repo.repo,
+              issue_number: Number(process.env.ISSUE_NUMBER),
+              body: `@${process.env.REQUESTER}\n\n构建已开始：${{ steps.req.outputs.summary }}\n\n进度与产物：${url}\n\n如需取消，请在本议题中准确回复 \`/cancel\`。请求提交者或具有写权限的协作者可以取消。\n\n构建完成后，产物位于本次运行页面底部（需登录 GitHub）；整机编译通常需要 2–3 小时，失败时也会上传诊断日志。`,
+            });
+
+      - name: 校验失败时回评并关闭议题
+        if: failure()
+        uses: actions/github-script@v8
+        env:
+          ISSUE_NUMBER: ${{ inputs.issue_number }}
+          REQUESTER: ${{ inputs.requester }}
+        with:
+          script: |
+            const url = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+            await github.rest.issues.createComment({
+              owner: context.repo.owner, repo: context.repo.repo,
+              issue_number: Number(process.env.ISSUE_NUMBER),
+              body: `@${process.env.REQUESTER}\n\n❌ 请求校验未通过，构建未开始。\n\n日志：${url}\n\n请核对附件格式与机型字段后重新提交。`,
+            });
+            await github.rest.issues.update({
+              owner: context.repo.owner, repo: context.repo.repo,
+              issue_number: Number(process.env.ISSUE_NUMBER), state: 'closed', state_reason: 'not_planned',
+            });
+
+      - name: 释放磁盘空间
+        run: |
+          sudo rm -rf /etc/apt/sources.list.d/* /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo docker image prune --all --force >/dev/null 2>&1 || true
+          echo "- 官方配置补全: ${{ steps.req.outputs.use_defconfig == '1' && '已启用' || '未启用' }}"
+          df -hT
+
+      - name: 安装编译依赖
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo -E apt-get -qq update
+          sudo -E apt-get -qq install build-essential clang flex bison g++ gawk gcc-multilib g++-multilib \
+                gettext git libncurses5-dev libssl-dev python3 python3-venv python3-setuptools python3-pyelftools rsync unzip zlib1g-dev file wget qemu-utils
+          # Use Ubuntu's dependency-managed interpreter for upstream Python tools.
+          /usr/bin/python3 -m venv --system-site-packages "$RUNNER_TEMP/build-python"
+          echo "$RUNNER_TEMP/build-python/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/build-python/bin/python3" -c 'import elftools; import setuptools'
+          sudo -E apt-get -qq autoremove --purge
+          sudo -E apt-get -qq clean
+          echo "Runner process timezone / Runner 进程时区: $TZ"
+
+      - name: 拉取源码
+        env:
+          REQUEST_BRANCH: ${{ steps.req.outputs.source_env }}
+          REQUEST_COMMIT: ${{ steps.req.outputs.request_commit }}
+        run: |
+          if [ -n "${{ steps.req.outputs.source_commit }}" ]; then
+            git init openwrt
+            git -C openwrt remote add origin "https://github.com/${{ steps.req.outputs.repo }}"
+            git -C openwrt fetch --depth 1 origin "${{ steps.req.outputs.source_commit }}"
+            git -C openwrt checkout --detach FETCH_HEAD
+            test "$(git -C openwrt rev-parse HEAD)" = "${{ steps.req.outputs.source_commit }}"
+          else
+            git clone "https://github.com/${{ steps.req.outputs.repo }}" -b "${{ steps.req.outputs.branch }}" --depth 1 openwrt
+          fi
+          cd openwrt && git log -1 --pretty='源码提交: %h %an %ad %s'
+          # 版本信息写进日志与运行摘要，排障时能对照“哪个定制器版本 × 哪个上游快照”
+          TEST_VERSION="$(tr -d '\r\n' < "$GITHUB_WORKSPACE/VERSION")"
+          echo "测试版本：$TEST_VERSION"
+          echo "定制器提交：${GITHUB_SHA::7}"
+          {
+            echo "### 🧾 构建信息"
+            echo ""
+            echo "- 测试版本：\`$TEST_VERSION\`"
+            echo "- 定制器提交：\`${GITHUB_SHA::7}\`"
+            echo "- 请求分支：\`${REQUEST_BRANCH:-main}\`"
+            echo "- 请求提交：\`${REQUEST_COMMIT:-未知}\`"
+            echo "- 流程分支：\`${GITHUB_REF_NAME:-未知}\`"
+            echo "- 流程提交：\`${GITHUB_SHA}\`"
+            echo "- 上游源码：\`$(git log -1 --format='%h %ad' --date=short)\` (${{ steps.req.outputs.repo }} @ ${{ steps.req.outputs.branch }})"
+            echo "- Catalog 修订：\`${{ steps.req.outputs.catalog_revision }}\` · \`${{ steps.req.outputs.catalog_asset }}\`"
+            echo "- 参数：\`${{ steps.req.outputs.device }} · ${{ steps.req.outputs.source }} · ${{ steps.req.outputs.version }} · ${{ steps.req.outputs.variant }}\`"
+            echo "- 插件：\`${{ steps.req.outputs.plugins }}\`"
+            echo "- 标识：\`${{ steps.req.outputs.tag }}\`"
+            echo "- 构建编号：\`${{ steps.req.outputs.build_ref }}\`"
+            echo "- 网页版本：\`${{ steps.req.outputs.page_version }}\`"
+            echo ""
+            echo "#### 固件设置"
+            echo ""
+            echo "| 设置项 | 已提交值 |"
+            echo "| --- | --- |"
+            echo "| 时区名称 | \`${{ steps.req.outputs.zonename }}\` |"
+            echo "| POSIX 时区 | \`${{ steps.req.outputs.timezone }}\` |"
+            echo "| 固件主题 | \`${{ steps.req.outputs.theme }}\` |"
+            echo "| NTP 服务器 | \`${{ steps.req.outputs.ntp_id }}\` · \`${{ steps.req.outputs.ntp_1 }}\` · \`${{ steps.req.outputs.ntp_2 }}\` · \`${{ steps.req.outputs.ntp_3 }}\` · \`${{ steps.req.outputs.ntp_4 }}\` |"
+            echo "| 软件包镜像 | \`${{ steps.req.outputs.package_mirror_id }}\` |"
+            echo ""
+          } >> "$GITHUB_STEP_SUMMARY"
+          df -hT
+
+      - name: 定制脚本第一阶段（安装软件包源之前）
+        run: |
+          chmod +x Shell/*.sh
+          cd openwrt
+          "$GITHUB_WORKSPACE/Shell/${{ steps.req.outputs.diy1 }}"
+
+      - name: 更新并安装软件包源
+        run: node tools/install-catalog-feeds.mjs openwrt catalog-build-inputs.json
+
+      - name: 定制脚本第二阶段（默认设置）
+        env:
+          WRT_LAN_IP: ${{ steps.req.outputs.lanip }}
+          WRT_ZONENAME: ${{ steps.req.outputs.zonename }}
+          WRT_TIMEZONE: ${{ steps.req.outputs.timezone }}
+          WRT_THEME: ${{ steps.req.outputs.theme }}
+          WRT_THEME_MODE: ${{ steps.req.outputs.theme_mode }}
+          WRT_NTP_1: ${{ steps.req.outputs.ntp_1 }}
+          WRT_NTP_2: ${{ steps.req.outputs.ntp_2 }}
+          WRT_NTP_3: ${{ steps.req.outputs.ntp_3 }}
+          WRT_NTP_4: ${{ steps.req.outputs.ntp_4 }}
+          WRT_NTP_ID: ${{ steps.req.outputs.ntp_id }}
+          WRT_PAGE_VERSION: ${{ steps.req.outputs.page_version }}
+          WRT_BUILD_REF: ${{ steps.req.outputs.build_ref }}
+        run: |
+          cd openwrt
+          "$GITHUB_WORKSPACE/Shell/${{ steps.req.outputs.diy2 }}"
+
+      - name: 设置初始密码（首次开机生效）
+        if: steps.req.outputs.rootpw != '' || steps.req.outputs.password_mode == 'empty' || steps.req.outputs.password_mode == 'secret'
+        env:
+          REQUEST_ROOT_PASSWORD: ${{ steps.req.outputs.rootpw }}
+          PASSWORD_MODE: ${{ steps.req.outputs.password_mode }}
+          DEFAULT_ROOT_PASSWORD: ${{ secrets.DEFAULT_ROOT_PASSWORD }}
+        run: |
+          set -euo pipefail
+          RPW="$REQUEST_ROOT_PASSWORD"
+          if [ -z "$RPW" ]; then
+            case "$PASSWORD_MODE" in
+              empty)
+                RPW='@empty'
+                ;;
+              secret)
+                if [ -z "$DEFAULT_ROOT_PASSWORD" ]; then
+                  echo "::error::项目密码策略要求配置 DEFAULT_ROOT_PASSWORD。"
+                  exit 1
+                fi
+                RPW="$DEFAULT_ROOT_PASSWORD"
+                ;;
+              *)
+                echo "::error::项目密码模式非法。"
+                exit 1
+                ;;
+            esac
+          fi
+          if [ "$RPW" != '@empty' ]; then
+            echo "::add-mask::$RPW"
+          fi
+          mkdir -p openwrt/files/etc/uci-defaults
+          if [ "$RPW" = "@empty" ]; then
+            printf '#!/bin/sh\npasswd -d root\nexit 0\n' > openwrt/files/etc/uci-defaults/99-init-password
+          else
+            ROOT_HASH="$(printf '%s' "$RPW" | openssl passwd -6 -stdin)"
+            case "$ROOT_HASH" in
+              '$6$'*) ;;
+              *) echo "::error::无法生成 root 密码哈希。"; exit 1 ;;
+            esac
+            echo "::add-mask::$ROOT_HASH"
+            printf '%s\n' '#!/bin/sh' "sed -i 's|^root:[^:]*:|root:${ROOT_HASH}:|' /etc/shadow" 'exit 0' > openwrt/files/etc/uci-defaults/99-init-password
+          fi
+          chmod +x openwrt/files/etc/uci-defaults/99-init-password
+          echo "初始密码脚本已创建"
+          unset DEFAULT_ROOT_PASSWORD REQUEST_ROOT_PASSWORD PASSWORD_MODE RPW ROOT_HASH
+
+      - name: 准备权威配置
+        run: |
+          cp reconstructed.config openwrt/.config
+          cp reconstructed.config openwrt/pre-defconfig.config
+
+      - name: 可选上游配置规范化
+        if: steps.req.outputs.use_defconfig == '1'
+        run: |
+          cd openwrt
+          echo "官方配置补全已启用：make defconfig"
+          set -o pipefail
+          make defconfig 2>&1 | tee "$GITHUB_WORKSPACE/defconfig.log"
+          cp .config "$GITHUB_WORKSPACE/defconfig.config"
+          diff -u pre-defconfig.config "$GITHUB_WORKSPACE/defconfig.config" > "$GITHUB_WORKSPACE/defconfig.diff" || true
+
+      - name: 记录未启用官方规范化
+        if: steps.req.outputs.use_defconfig != '1'
+        run: |
+          cp reconstructed.config defconfig.config
+          : > defconfig.diff
+          : > defconfig.log
+
+      - name: 核验显式配置覆盖
+        run: |
+          node tools/verify-effective-config.mjs \
+            --overrides request-overrides.json \
+            --config openwrt/.config \
+            --out config-verification.json \
+            --stage post-defconfig
+
+      - name: 应用软件包镜像（APK/OPKG）
+        env:
+          WRT_WORKSPACE: ${{ github.workspace }}
+          WRT_PACKAGE_MIRROR_ID: ${{ steps.req.outputs.package_mirror_id }}
+          WRT_SOURCE_ID: ${{ steps.req.outputs.source }}
+          WRT_THEME_MODE: ${{ steps.req.outputs.theme_mode }}
+          WRT_BRANCH: ${{ steps.req.outputs.branch }}
+          WRT_ZONENAME: ${{ steps.req.outputs.zonename }}
+          WRT_TIMEZONE: ${{ steps.req.outputs.timezone }}
+          WRT_THEME: ${{ steps.req.outputs.theme }}
+          WRT_NTP_1: ${{ steps.req.outputs.ntp_1 }}
+          WRT_NTP_2: ${{ steps.req.outputs.ntp_2 }}
+          WRT_NTP_3: ${{ steps.req.outputs.ntp_3 }}
+          WRT_NTP_4: ${{ steps.req.outputs.ntp_4 }}
+          WRT_NTP_ID: ${{ steps.req.outputs.ntp_id }}
+          WRT_PAGE_VERSION: ${{ steps.req.outputs.page_version }}
+          WRT_BUILD_REF: ${{ steps.req.outputs.build_ref }}
+          WRT_PACKAGE_MIRROR_REPORT: ${{ github.workspace }}/package-mirror-report.json
+        run: |
+          cd openwrt
+          "$GITHUB_WORKSPACE/Shell/apply-package-mirror.sh"
+
+      - name: 核验固件设置
+        if: steps.req.outputs.firmware_snapshot == '1'
+        env:
+          EXPECTED_ZONENAME: ${{ steps.req.outputs.zonename }}
+          EXPECTED_TIMEZONE: ${{ steps.req.outputs.timezone }}
+          EXPECTED_THEME: ${{ steps.req.outputs.theme }}
+          EXPECTED_NTP: ${{ steps.req.outputs.ntp_id }}
+          EXPECTED_PACKAGE_MIRROR: ${{ steps.req.outputs.package_mirror_id }}
+        run: |
+          set -euo pipefail
+          INFO="openwrt/files/etc/weig-build-info"
+          test -s "$INFO"
+          test -s "openwrt/files/etc/uci-defaults/zzzz-weig-system"
+          grep -Fx "zonename=$EXPECTED_ZONENAME" "$INFO"
+          grep -Fx "timezone=$EXPECTED_TIMEZONE" "$INFO"
+          grep -Fx "theme=$EXPECTED_THEME" "$INFO"
+          grep -Fx "ntp=$EXPECTED_NTP" "$INFO"
+          grep -Fx "package_mirror_requested=$EXPECTED_PACKAGE_MIRROR" "$INFO"
+          grep -Eq '^package_mirror_effective=.+$' "$INFO"
+          grep -Eq '^package_managers=.+$' "$INFO"
+          cp "$INFO" firmware-settings.txt
+
+      - name: 记录实际构建配置
+        env:
+          REQUEST_BRANCH: ${{ steps.req.outputs.source_env }}
+          REQUEST_COMMIT: ${{ steps.req.outputs.request_commit }}
+        run: |
+          cd openwrt
+          cp .config "$GITHUB_WORKSPACE/build.config"
+          PACKAGE_MIRROR_EFFECTIVE="$(node -p 'JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).effective || "source-default"' "$GITHUB_WORKSPACE/package-mirror-report.json")"
+          PACKAGE_MANAGERS="$(node -p '(JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).packageManagers || ["unknown"]).join(",")' "$GITHUB_WORKSPACE/package-mirror-report.json")"
+          PACKAGE_MIRROR_FALLBACK="$(node -p 'String(Boolean(JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).fallback))' "$GITHUB_WORKSPACE/package-mirror-report.json")"
+          TEST_VERSION="$(tr -d '\r\n' < "$GITHUB_WORKSPACE/VERSION")"
+          {
+            echo "test_version=$TEST_VERSION"
+            echo "customizer=${GITHUB_SHA::7}"
+            echo "request_branch=${REQUEST_BRANCH:-main}"
+            echo "request_commit=${REQUEST_COMMIT:-未知}"
+            echo "workflow_branch=${GITHUB_REF_NAME:-未知}"
+            echo "workflow_commit=${GITHUB_SHA}"
+            echo "upstream=$(git rev-parse --short HEAD)"
+            echo "device=${{ steps.req.outputs.device }}"
+            echo "source=${{ steps.req.outputs.source }}"
+            echo "version=${{ steps.req.outputs.version }}"
+            echo "variant=${{ steps.req.outputs.variant }}"
+            echo "request_mode=${{ steps.req.outputs.request_mode }}"
+            echo "use_defconfig=${{ steps.req.outputs.use_defconfig }}"
+            if [ "${{ steps.req.outputs.use_defconfig }}" = "1" ]; then
+              echo "config_policy=upstream-defconfig"
+            else
+              echo "config_policy=authoritative-no-defconfig"
+            fi
+            echo "config_id=${{ steps.req.outputs.config_id }}"
+            echo "reconstructed_sha256=${{ steps.req.outputs.reconstructed_sha256 }}"
+            echo "plugins=${{ steps.req.outputs.plugins }}"
+            echo "tag=${{ steps.req.outputs.tag }}"
+            echo "build_ref=${{ steps.req.outputs.build_ref }}"
+            echo "page_version=${{ steps.req.outputs.page_version }}"
+            echo "zonename=${{ steps.req.outputs.zonename }}"
+            echo "timezone=${{ steps.req.outputs.timezone }}"
+            echo "theme=${{ steps.req.outputs.theme }}"
+            echo "ntp=${{ steps.req.outputs.ntp_id }}"
+            echo "ntp_servers=${{ steps.req.outputs.ntp_1 }} ${{ steps.req.outputs.ntp_2 }} ${{ steps.req.outputs.ntp_3 }} ${{ steps.req.outputs.ntp_4 }}"
+            echo "package_mirror_requested=${{ steps.req.outputs.package_mirror_id }}"
+            echo "package_mirror_effective=$PACKAGE_MIRROR_EFFECTIVE"
+            echo "package_managers=$PACKAGE_MANAGERS"
+            echo "package_mirror_fallback=$PACKAGE_MIRROR_FALLBACK"
+          } | tee "$GITHUB_WORKSPACE/build-metadata.txt"
+          {
+            echo "#### 软件包镜像"
+            echo ""
+            printf -- '- 请求：`%s`\n' '${{ steps.req.outputs.package_mirror_id }}'
+            printf -- '- 生效：`%s`\n' "$PACKAGE_MIRROR_EFFECTIVE"
+            printf -- '- 包管理器：`%s`\n' "$PACKAGE_MANAGERS"
+            printf -- '- 回退：`%s`\n' "$PACKAGE_MIRROR_FALLBACK"
+            printf -- '- 报告：`%s`（配置产物）\n' 'package-mirror-report.json'
+            echo ""
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: 上传最终 .config（编译失败也能拿到）
+        if: always() && steps.req.outcome == 'success'
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.req.outputs.artifact_ref }}-CONFIG
+          path: |
+            openwrt/.config
+            profile-baseline.config
+            reconstructed.config
+            request-overrides.json
+            config-verification.json
+            pre-defconfig.config
+            defconfig.config
+            defconfig.diff
+            defconfig.log
+            package-info.txt.gz
+            package-deps.mk.gz
+            catalog-symbol-kinds.json
+            build.config
+            build-metadata.txt
+            request-audit.json
+            package-mirror-report.json
+            firmware-settings.txt
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 60
+
+      - name: 下载依赖包
+        run: |
+          cd openwrt
+          case "${{ steps.req.outputs.download_jobs }}" in
+            auto) JOBS=$(( $(nproc) + 1 )) ;;
+            ''|*[!0-9]*) echo "::error::项目下载并发配置非法。"; exit 1 ;;
+            *) JOBS="${{ steps.req.outputs.download_jobs }}" ;;
+          esac
+          echo "下载并发：$JOBS"
+          set +e
+          set -o pipefail
+          stdbuf -oL -eL make download -j"$JOBS" 2>&1 |
+            tee "$GITHUB_WORKSPACE/download.log"
+          DOWNLOAD_RC=${PIPESTATUS[0]}
+          set -e
+          echo "下载退出码：$DOWNLOAD_RC"
+          {
+            echo "### 📥 下载阶段"
+            echo ""
+            echo "- 并发数：\`$JOBS\`"
+            echo "- 退出码：\`$DOWNLOAD_RC\`"
+            echo "- 运行页面会实时显示原始输出，并保存到 \`download.log\`。"
+            echo ""
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$DOWNLOAD_RC" -ne 0 ]; then
+            echo "::warning::部分依赖下载失败，将继续编译；完整信息已写入 download.log。"
+          fi
+
+      - name: 编译(原始实时日志)
+        id: compile
+        continue-on-error: true
+        run: |
+          cd openwrt
+          case "${{ steps.req.outputs.compile_jobs }}" in
+            auto) JOBS=$(( $(nproc) + 1 )) ;;
+            ''|*[!0-9]*) echo "::error::项目编译并发配置非法。"; exit 1 ;;
+            *) JOBS="${{ steps.req.outputs.compile_jobs }}" ;;
+          esac
+          echo "编译并发：$JOBS"
+          set +e
+          set -o pipefail
+          stdbuf -oL -eL make -j"$JOBS" BUILD_LOG=1 2>&1 |
+            tee "$GITHUB_WORKSPACE/build.log"
+          RC=${PIPESTATUS[0]}
+          echo "exit_code=$RC" >> "$GITHUB_OUTPUT"
+          set -e
+          {
+            echo "### 🛠️ 编译"
+            echo ""
+            echo "- 并发数：\`$JOBS\`"
+            echo "- 命令：\`make -j$JOBS BUILD_LOG=1\`"
+            echo "- 退出码：\`$RC\`"
+            echo "- 运行页面会实时显示原始输出，并保存到 \`build.log\`。"
+            echo ""
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$RC" -ne 0 ]; then
+            echo "::error::并行编译失败，将先冻结原始现场，再进入单线程诊断。"
+          fi
+          exit "$RC"
+
+      - name: 冻结并行失败现场
+        if: steps.compile.outcome == 'failure'
+        run: |
+          "$GITHUB_WORKSPACE/Shell/collect-build-evidence.sh" snapshot parallel \
+            "$GITHUB_WORKSPACE/build.log" "$GITHUB_WORKSPACE/openwrt" "$GITHUB_WORKSPACE/failure-logs"
+          rm -rf "$GITHUB_WORKSPACE/openwrt/logs"
+
+      - name: 单线程定位失败原因
+        id: diagnose
+        if: steps.compile.outcome == 'failure'
+        continue-on-error: true
+        timeout-minutes: 185
+        run: |
+          cd openwrt
+          echo "单线程重试：make -j1 V=s BUILD_LOG=1（上限 180 分钟）"
+          set +e
+          set -o pipefail
+          timeout 180m stdbuf -oL -eL make -j1 V=s BUILD_LOG=1 2>&1 |
+            tee "$GITHUB_WORKSPACE/build-diagnostic.log"
+          RC=${PIPESTATUS[0]}
+          echo "exit_code=$RC" >> "$GITHUB_OUTPUT"
+          set -e
+          {
+            echo "### 🔎 单线程重试"
+            echo ""
+            echo "- 命令：\`make -j1 V=s BUILD_LOG=1\`"
+            echo "- 上限：\`180 分钟\`"
+            echo "- 退出码：\`$RC\`"
+            echo "- 日志：\`build-diagnostic.log\`"
+            echo "- 结果：退出码 0 表示构建继续；124 表示超时；其他非零退出视为失败。"
+            echo ""
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$RC" -eq 124 ]; then
+            echo "::warning::单线程重试超过 180 分钟，已停止；请查看 diagnostic/。"
+          elif [ "$RC" -ne 0 ]; then
+            echo "::error::单线程重试仍失败；请查看 diagnostic/。"
+          fi
+          exit "$RC"
+
+      - name: 冻结单线程诊断现场
+        if: always() && steps.compile.outcome == 'failure' && steps.diagnose.outcome != 'skipped'
+        run: |
+          "$GITHUB_WORKSPACE/Shell/collect-build-evidence.sh" snapshot diagnostic \
+            "$GITHUB_WORKSPACE/build-diagnostic.log" "$GITHUB_WORKSPACE/openwrt" "$GITHUB_WORKSPACE/failure-logs"
+
+      - name: 确认编译结果
+        if: always()
+        run: |
+          if [ "${{ steps.compile.outcome }}" = "success" ]; then
+            echo "并行编译成功"
+            exit 0
+          fi
+          if [ "${{ steps.compile.outcome }}" = "skipped" ] || [ -z "${{ steps.compile.outcome }}" ]; then
+            echo "前置步骤失败，编译未开始"
+            exit 0
+          fi
+          if [ "${{ steps.diagnose.outcome }}" = "success" ]; then
+            echo "::warning::并行编译失败，但单线程重试成功；构建继续。"
+            {
+              echo "### ✅ 单线程重试后恢复"
+              echo ""
+              echo "- 并行编译：失败"
+              echo "- 单线程重试（make -j1 V=s BUILD_LOG=1）：成功"
+              echo ""
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          echo "::error::并行编译与单线程重试均失败；请下载构建日志产物。"
+          exit 1
+
+      - name: 收集失败日志
+        if: failure() || steps.compile.outcome == 'failure'
+        run: |
+          mkdir -p failure-logs
+          cp download.log failure-logs/ 2>/dev/null || true
+          # Preserve metadata already produced by the upstream build/feeds.
+          # Do not run a resolver or compatibility review to collect evidence.
+          if [ -s openwrt/tmp/.packageinfo ]; then gzip -n -9 -c openwrt/tmp/.packageinfo > package-info.txt.gz; fi
+          if [ -s openwrt/tmp/.packagedeps ]; then gzip -n -9 -c openwrt/tmp/.packagedeps > package-deps.mk.gz; fi
+          cp package-info.txt.gz package-deps.mk.gz catalog-symbol-kinds.json failure-logs/ 2>/dev/null || true
+          cp build-metadata.txt failure-logs/ 2>/dev/null || true
+          cp profile-baseline.config reconstructed.config request-overrides.json config-verification.json request-audit.json package-mirror-report.json pre-defconfig.config defconfig.config defconfig.diff defconfig.log build.config failure-logs/ 2>/dev/null || true
+          cp openwrt/.config failure-logs/final.config 2>/dev/null || true
+
+          PARALLEL_OUTCOME="${{ steps.compile.outcome }}"
+          PARALLEL_EXIT="${{ steps.compile.outputs.exit_code }}"
+          DIAGNOSTIC_OUTCOME="${{ steps.diagnose.outcome }}"
+          DIAGNOSTIC_EXIT="${{ steps.diagnose.outputs.exit_code }}"
+          PARALLEL_RESULT="未开始"
+          DIAGNOSTIC_RESULT="未运行"
+          FINAL_RESULT="构建失败"
+          CONFIG_RESULT="$(node -p 'try { JSON.parse(require("fs").readFileSync("failure-logs/config-verification.json", "utf8")).result || "未运行" } catch { "未运行" }')"
+          CONFIG_CODE="$(node -p 'try { JSON.parse(require("fs").readFileSync("failure-logs/config-verification.json", "utf8")).code || "无" } catch { "无" }')"
+          if [ "$PARALLEL_OUTCOME" = "success" ]; then
+            PARALLEL_RESULT="已成功"
+            FINAL_RESULT="编译后失败"
+          elif [ "$PARALLEL_OUTCOME" = "failure" ]; then
+            PARALLEL_RESULT="失败"
+            if [ "$DIAGNOSTIC_EXIT" = "0" ]; then
+              DIAGNOSTIC_RESULT="已成功"
+              FINAL_RESULT="已恢复"
+            elif [ "$DIAGNOSTIC_EXIT" = "124" ]; then
+              DIAGNOSTIC_RESULT="超时"
+            elif [ -n "$DIAGNOSTIC_EXIT" ]; then
+              DIAGNOSTIC_RESULT="失败"
+            elif [ "$DIAGNOSTIC_OUTCOME" = "failure" ]; then
+              DIAGNOSTIC_RESULT="失败"
+            elif [ "$DIAGNOSTIC_OUTCOME" = "cancelled" ]; then
+              DIAGNOSTIC_RESULT="已取消"
+            fi
+          fi
+
+          ROOTFS_PARTSIZE="$(sed -n 's/^CONFIG_TARGET_ROOTFS_PARTSIZE=//p' failure-logs/final.config 2>/dev/null | tail -n 1 | tr -d '\r')"
+          ROOTFS_TOO_SMALL=false
+          if grep -Eqi 'ext4_allocate[^:]*:.*out of space|failed to allocate [0-9]+ blocks, out of space' \
+            failure-logs/parallel/build.log failure-logs/diagnostic/build.log 2>/dev/null; then
+            ROOTFS_TOO_SMALL=true
+          fi
+
+          {
+            echo "===================== 构建诊断 ====================="
+            echo "测试版本: $(tr -d '\r\n' < VERSION)"
+            echo "机型: ${{ steps.req.outputs.device }}"
+            echo "源码: ${{ steps.req.outputs.source }} @ ${{ steps.req.outputs.branch }}"
+            echo "版本: ${{ steps.req.outputs.version }}   变体: ${{ steps.req.outputs.variant }}"
+            echo "请求分支: ${{ steps.req.outputs.source_env || 'main' }}"
+            echo "请求提交: ${{ steps.req.outputs.request_commit || '未知' }}"
+            echo "流程分支: ${GITHUB_REF_NAME:-未知}"
+            echo "流程提交: ${GITHUB_SHA}"
+            echo "网页版本: ${{ steps.req.outputs.page_version }}"
+            echo "插件: ${{ steps.req.outputs.plugins }}"
+            echo "标识: ${{ steps.req.outputs.tag }}   运行编号: ${{ github.run_id }}"
+            echo "本次构建: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+            echo ""
+            echo "-------- 阶段结果 --------"
+            echo "配置覆盖核验"
+            echo "  结果: $CONFIG_RESULT"
+            echo "  代码: $CONFIG_CODE"
+            echo "并行编译"
+            echo "  结果: $PARALLEL_RESULT"
+            echo "  退出: ${PARALLEL_EXIT:-无}"
+            echo "  日志: $([ -d failure-logs/parallel ] && echo 'parallel/' || echo '无')"
+            echo "单线程重试"
+            echo "  命令: make -j1 V=s BUILD_LOG=1"
+            echo "  上限: 180 分钟"
+            echo "  结果: $DIAGNOSTIC_RESULT"
+            echo "  退出: ${DIAGNOSTIC_EXIT:-无}"
+            echo "  日志: $([ -d failure-logs/diagnostic ] && echo 'diagnostic/' || echo '无')"
+            echo "最终结果"
+            echo "  $FINAL_RESULT"
+            if [ "$ROOTFS_TOO_SMALL" = "true" ]; then
+              echo ""
+              echo "-------- 根文件系统容量 --------"
+              echo "根文件系统镜像容量过小。"
+              echo "项目: 根文件系统分区大小（单位 MiB）"
+              if [ -n "$ROOTFS_PARTSIZE" ]; then
+                echo "当前值: $ROOTFS_PARTSIZE MiB"
+              else
+                echo "当前值: 未知"
+              fi
+              echo "路径: Target Images → TARGET_ROOTFS_PARTSIZE"
+              echo "请增大 TARGET_ROOTFS_PARTSIZE 后重新构建。"
+            fi
+            echo ""
+            echo "-------- 已收集日志 --------"
+            for stage in parallel diagnostic; do
+              if [ -d "failure-logs/$stage" ]; then
+                echo "[$stage/]"
+                for name in build.log errors.txt last-targets.txt tail.txt package-logs.tar.gz evidence.txt; do
+                  [ -f "failure-logs/$stage/$name" ] && echo "- $stage/$name"
+                done
+              fi
+            done
+            echo ""
+            echo "-------- 定位关键字 --------"
+            for stage in parallel diagnostic; do
+              [ -s "failure-logs/$stage/errors.txt" ] || continue
+              echo "[$stage/errors.txt]"
+              tail -n 40 "failure-logs/$stage/errors.txt"
+            done
+            echo ""
+            echo "-------- 最后出错的目标 --------"
+            for stage in parallel diagnostic; do
+              [ -s "failure-logs/$stage/last-targets.txt" ] || continue
+              echo "[$stage/last-targets.txt]"
+              tail -n 20 "failure-logs/$stage/last-targets.txt"
+            done
+            echo ""
+            echo "完整日志见 parallel/ 与 diagnostic/；两阶段证据互不覆盖。"
+          } > failure-logs/00-SUMMARY.txt
+          cat failure-logs/00-SUMMARY.txt >> "$GITHUB_STEP_SUMMARY" || true
+
+          {
+            echo ''
+            echo '## 📥 完整日志取件'
+            echo ''
+            echo '| 步骤 | 操作 |'
+            echo '| --- | --- |'
+            echo '| 1 | 打开本次运行：${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }} |'
+            echo '| 2 | 滚动到页面最底部的 **产物** 区 |'
+            echo '| 3 | 下载并解压 `${{ steps.req.outputs.artifact_ref }}-BUILD-LOGS` |'
+            echo '| 4 | 先读 `00-SUMMARY.txt`；并行现场看 `parallel/`，单线程诊断看 `diagnostic/` |'
+            echo '| 5 | 每阶段依次查看 `errors.txt` → `last-targets.txt` → `tail.txt` → `build.log` → `package-logs.tar.gz`（如有） |'
+            echo ''
+            echo '> ⏳ 构建产物统一保留 60 天，过期需重新提交构建。'
+          } >> "$GITHUB_STEP_SUMMARY" || true
+          ls -lh failure-logs
+          echo "📤 产物：${{ steps.req.outputs.artifact_ref }}-BUILD-LOGS — parallel/ 保存原始并行现场，diagnostic/ 保存单线程诊断现场。"
+
+      - name: 收集菜单配置中选为 M 的软件包
+        if: success()
+        run: node tools/collect-optional-packages.mjs --config openwrt/.config --bin openwrt/bin --out optional-packages
+
+      - name: 检查空间
+        if: (!cancelled())
+        run: df -hT
+
+      - name: 分类产物并生成下载说明
+        id: classify_artifacts
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          ROOT="$GITHUB_WORKSPACE/artifact-staging"
+          FIRMWARE="$ROOT/FIRMWARE-OTHER"
+          STANDALONE="$ROOT/STANDALONE"
+          LOGS="$ROOT/BUILD-LOGS"
+          PLAN="$GITHUB_WORKSPACE/artifact-publish-plan.json"
+          mkdir -p "$LOGS"
+
+          cp download.log build-metadata.txt firmware-settings.txt "$LOGS/" 2>/dev/null || true
+          if [ -d failure-logs ]; then
+            cp -a failure-logs/. "$LOGS/"
+          else
+            cp build.log "$LOGS/" 2>/dev/null || true
+          fi
+          printf '%s\n' \
+            '构建日志' \
+            '若存在 00-SUMMARY.txt，请先阅读；parallel/ 保存原始并行失败现场，diagnostic/ 保存单线程诊断现场。' \
+            '成功且未进入诊断时，仅保留常规 build.log 与 download.log。' \
+            '构建产物统一保留 60 天。' > "$LOGS/00-请先读我-README.txt"
+
+          # Preserve diagnostics even when request validation never produced
+          # an artifact identity. Do not manufacture a firmware publication.
+          if [ -z "${{ steps.req.outputs.artifact_ref }}" ]; then
+            echo "未取得有效的产物身份，仅保留日志。"
+            exit 0
+          fi
+
+          node tools/artifact-publish.mjs \
+            --source openwrt/bin/targets \
+            --staging "$ROOT" \
+            --artifact-ref "${{ steps.req.outputs.artifact_ref }}" \
+            --policy .github/automation-policy.json \
+            --plan "$PLAN"
+
+          HAS_STANDALONE="$(node -p 'String(JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).hasStandalone)' "$PLAN")"
+          STANDALONE_SUFFIXES="$(node -p 'JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).standaloneSuffixes.join(", ")' "$PLAN")"
+          STANDALONE_COUNT="$(node -p 'JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).standalone.length' "$PLAN")"
+          if [ "$HAS_STANDALONE" = "true" ]; then
+            (cd "$STANDALONE" && sha256sum -- *) > "$FIRMWARE/${{ steps.req.outputs.artifact_ref }}-sha256sums-standalone.txt"
+          fi
+          if [ -s firmware-settings.txt ]; then
+            cp firmware-settings.txt "$FIRMWARE/${{ steps.req.outputs.artifact_ref }}-00-BUILD-SETTINGS.txt"
+          fi
+          printf '%s\n' \
+            '其他固件与构建文件' \
+            '命中独立发布后缀策略的固件会单独发布，不会放在本目录；其余文件保留在这里。' \
+            '刷机前务必核对具体机型与分区布局。' > "$FIRMWARE/00-请先读我-README.txt"
+
+          {
+            echo ''
+            echo '## 📦 固件下载与安装选择'
+            echo ''
+            echo '> [!IMPORTANT]'
+            echo "> 独立发布后缀：\`$STANDALONE_SUFFIXES\`。命中的 $STANDALONE_COUNT 个文件会各自成为独立产物；如需增加后缀，修改自动化策略即可。"
+            echo "> 命中配置后缀策略的文件会逐个上传，无需修改本流程。"
+            echo ''
+            echo '| 产物 | 内容 |'
+            echo '| --- | --- |'
+            echo '| 📦 `${{ steps.req.outputs.artifact_ref }}-<独立固件文件>` | 命中独立发布后缀的固件；一个文件对应一个产物。 |'
+            echo '| 📁 `${{ steps.req.outputs.artifact_ref }}-FIRMWARE-OTHER` | 其余固件文件、清单、构建信息与通用校验和。 |'
+            echo '| ⚙️ `${{ steps.req.outputs.artifact_ref }}-CONFIG` | 用户提交配置、实际开编配置与构建元数据。 |'
+            echo '| 🧾 `${{ steps.req.outputs.artifact_ref }}-BUILD-LOGS` | 完整的下载与编译日志；保留 60 天。 |'
+            echo '| 🧩 `${{ steps.req.outputs.artifact_ref }}-OPTIONAL-PACKAGES` | 菜单中选为 M 的软件包：已编译但未写入固件。 |'
+            echo ''
+            echo '> [!WARNING]'
+            echo '> `sysupgrade` 不是通用更新包。机型、当前固件或分区布局不确定时不要刷。'
+            echo ''
+            echo '- 固件、配置、构建信息与完整日志统一保留 **60 天**。'
+            echo ''
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 生成独立固件清单
+        id: artifact_manifest
+        if: (!cancelled()) && steps.req.outcome == 'success' && steps.classify_artifacts.outcome == 'success'
+        shell: bash
+        run: |
+          set -euo pipefail
+          node - "$GITHUB_WORKSPACE/artifact-publish-plan.json" <<'NODE' >> "$GITHUB_OUTPUT"
+          const fs = require('fs');
+          const plan = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
+          console.log(`matrix=${JSON.stringify(plan.matrix)}`);
+          console.log(`has_standalone=${plan.hasStandalone ? 'true' : 'false'}`);
+          NODE
+
+      - name: 上传独立固件桥接包
+        id: standalone_bridge
+        if: success() && steps.artifact_manifest.outputs.has_standalone == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.req.outputs.artifact_ref }}-STANDALONE-BRIDGE
+          path: artifact-staging/STANDALONE/
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: 上传其他固件文件
+        if: success()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.req.outputs.artifact_ref }}-FIRMWARE-OTHER
+          path: artifact-staging/FIRMWARE-OTHER/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 60
+
+      - name: 上传完整日志
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.req.outputs.artifact_ref || format('request-{0}-{1}', github.run_id, github.run_attempt) }}-BUILD-LOGS
+          path: artifact-staging/BUILD-LOGS/
+          if-no-files-found: warn
+          retention-days: 60
+
+      - name: 上传可选的 M 软件包
+        if: success()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.req.outputs.artifact_ref }}-OPTIONAL-PACKAGES
+          path: optional-packages/
+          if-no-files-found: warn
+          compression-level: 0
+          retention-days: 60
+
+  publish-standalone:
+    name: 发布独立固件
+    needs: build
+    if: needs.build.result == 'success'
+    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        file: ${{ fromJSON(needs.build.outputs.standalone_matrix || '[{"name":"__none__","enabled":false}]') }}
+    steps:
+      - name: 下载独立固件桥接包
+        if: matrix.file.enabled == true
+        uses: actions/download-artifact@v8
+        with:
+          name: ${{ needs.build.outputs.artifact_ref }}-STANDALONE-BRIDGE
+          path: standalone-bridge
+
+      - name: 逐个上传独立固件
+        if: matrix.file.enabled == true
+        uses: actions/upload-artifact@v7
+        with:
+          path: standalone-bridge/${{ matrix.file.name }}
+          archive: false
+          if-no-files-found: error
+          retention-days: 60
+
+  cleanup-standalone-bridge:
+    name: 清理独立固件桥接包
+    needs: [build, publish-standalone]
+    if: always() && needs.build.outputs.bridge_artifact_id != ''
+    runs-on: ubuntu-22.04
+    steps:
+      - name: 删除本次桥接产物
+        continue-on-error: true
+        uses: actions/github-script@v8
+        env:
+          BRIDGE_ARTIFACT_ID: ${{ needs.build.outputs.bridge_artifact_id }}
+        with:
+          script: |
+            await github.rest.actions.deleteArtifact({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              artifact_id: Number(process.env.BRIDGE_ARTIFACT_ID),
+            });
+
+  notify:
+    name: 最终结果
+    needs: [admission, build, publish-standalone, cleanup-standalone-bridge]
+    if: always() && needs.build.outputs.build_ref != ''
+    runs-on: ubuntu-22.04
+    steps:
+      - name: 回评最终结果
+        uses: actions/github-script@v8
+        env:
+          BUILD_RESULT: ${{ needs.build.result }}
+          PUBLISH_RESULT: ${{ needs.publish-standalone.result }}
+          ARTIFACT_REF: ${{ needs.build.outputs.artifact_ref }}
+          ISSUE_NUMBER: ${{ inputs.issue_number }}
+          REQUESTER: ${{ inputs.requester }}
+        with:
+          script: |
+            const ok = process.env.BUILD_RESULT === 'success' && process.env.PUBLISH_RESULT === 'success';
+            const url = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+            const ref = process.env.ARTIFACT_REF;
+            const body = ok
+              ? `@${process.env.REQUESTER}\n\n✅ 构建与独立固件发布均已完成。\n\n下载：${url}\n\n- 命中独立发布后缀的固件会按文件逐个上传：\`${ref}-<独立固件文件>\`。\n- \`${ref}-CONFIG\`、\`${ref}-BUILD-LOGS\`、\`${ref}-OPTIONAL-PACKAGES\`、\`${ref}-FIRMWARE-OTHER\` 包含分类后的附带文件；没有内容时对应产物可能不存在。\n\n首次刷机通常选 \`factory\`；只有当前固件与闪存布局兼容时才使用 \`sysupgrade\`。`
+              : `@${process.env.REQUESTER}\n\n❌ 构建或独立固件发布失败。\n\n构建：${process.env.BUILD_RESULT}；独立发布：${process.env.PUBLISH_RESULT}\n\n请打开本次运行，查看 \`${ref}-CONFIG\` 与 \`${ref}-BUILD-LOGS\`：${url}`;
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: Number(process.env.ISSUE_NUMBER),
+              body,
+            });
+            await github.rest.issues.update({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: Number(process.env.ISSUE_NUMBER),
+              state: 'closed',
+              state_reason: ok ? 'completed' : 'not_planned',
+            });

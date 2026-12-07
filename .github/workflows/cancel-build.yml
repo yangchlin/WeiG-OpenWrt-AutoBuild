@@ -1,0 +1,119 @@
+name: 取消定制构建
+run-name: "取消构建 · #${{ github.event.issue.number }}"
+
+on:
+  issue_comment:
+    types: [created]
+
+permissions: {}
+
+concurrency:
+  group: cancel-build-issue-${{ github.event.issue.number }}
+  cancel-in-progress: false
+
+jobs:
+  cancel:
+    name: 取消构建
+    if: github.event.issue.pull_request == null
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      contents: read
+      issues: write
+    steps:
+      - name: 核验提交者并取消
+        uses: actions/github-script@v8
+        with:
+          retries: 3
+          script: |
+            const command = context.payload.comment.body.trim().toLowerCase();
+            if (command !== '/cancel') return;
+            const issue = context.payload.issue;
+            if (!issue.title.startsWith('[build]')) return;
+            const requester = issue.user.login;
+            const commenter = context.payload.comment.user.login;
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+            let permission = 'read';
+            if (commenter.toLowerCase() === owner.toLowerCase()) permission = 'admin';
+            else {
+              try {
+                ({ data: { permission } } = await github.rest.repos.getCollaboratorPermissionLevel({
+                  owner, repo, username: commenter,
+                }));
+              } catch (error) {
+                if (error.status !== 404) throw error;
+              }
+            }
+            const authorized = commenter.toLowerCase() === requester.toLowerCase() ||
+              ['write', 'maintain', 'admin'].includes(String(permission).toLowerCase());
+            if (!authorized) {
+              await github.rest.issues.createComment({
+                owner, repo, issue_number: issue.number,
+                body: `@${commenter}\n\n权限不足\n\n只有请求提交者或具有写权限的协作者可以取消本构建。`,
+              });
+              return;
+            }
+            // Stop pending dispatch before inspecting active Runs. API errors
+            // are retried by github-script; an ambiguous cancel response is
+            // reconciled against the Run instead of assumed to be failure.
+            await github.rest.issues.update({
+              owner, repo, issue_number: issue.number, state: 'closed', state_reason: 'not_planned',
+            });
+            const list = (status) => github.paginate(github.rest.actions.listWorkflowRuns, {
+              owner, repo, workflow_id: 'custom-build.yml', status, per_page: 100,
+              request: { timeout: 10000 },
+            });
+            const dispatchPrefixes = [
+              `${requester}#${issue.number} `,
+              `Build ${requester}#${issue.number} · `,
+            ].map((prefix) => prefix.toLowerCase());
+            const issueMarker = `#${issue.number}/`.toLowerCase();
+            const matching = [...await list('queued'), ...await list('in_progress')]
+              .filter((run) => {
+                const title = String(run.display_title || '').toLowerCase();
+                return run.event === 'workflow_dispatch' &&
+                  (title.includes(issueMarker) || dispatchPrefixes.some((prefix) => title.startsWith(prefix)));
+              });
+            // A Run can move from queued to in_progress between list calls.
+            const active = [...new Map(matching.map(run => [run.id, run])).values()];
+            if (!active.length) {
+              await github.rest.issues.createComment({
+                owner, repo, issue_number: issue.number,
+                body: `@${commenter}\n\n未找到运行中的构建；关闭本议题也会阻止尚未开始的派发。`,
+              });
+              return;
+            }
+            const recoverable = (error) => [409, 422, 429, 500, 502, 503, 504].includes(Number(error.status)) ||
+              ['ECONNRESET', 'ETIMEDOUT'].includes(error.code);
+            const stopped = await Promise.all(active.map(async (run) => {
+              const started = Date.now();
+              const deadline = started + 180000;
+              const parameters = { owner, repo, run_id: run.id, request: { timeout: 10000 } };
+              let forceRequested = false;
+              let lastError = null;
+              try { await github.rest.actions.cancelWorkflowRun(parameters); }
+              catch (error) { if (!recoverable(error)) throw error; lastError = error; }
+              while (Date.now() < deadline) {
+                try {
+                  const { data: latest } = await github.rest.actions.getWorkflowRun(parameters);
+                  if (latest.status === 'completed') return { url: run.html_url, conclusion: latest.conclusion };
+                  if (!forceRequested && Date.now() - started >= 15000) {
+                    await github.request('POST /repos/{owner}/{repo}/actions/runs/{run_id}/force-cancel', parameters);
+                    forceRequested = true;
+                  }
+                } catch (error) {
+                  if (!recoverable(error)) throw error;
+                  lastError = error;
+                }
+                await new Promise((resolve) => setTimeout(resolve, 5000));
+              }
+              throw new Error(`无法确认运行已取消：${run.html_url}${lastError ? '：' + lastError.message : ''}`);
+            }));
+            const cancelled = stopped.filter((run) => run.conclusion === 'cancelled').map((run) => run.url);
+            const completed = stopped.filter((run) => run.conclusion !== 'cancelled').map((run) => run.url);
+            await github.rest.issues.createComment({
+              owner, repo, issue_number: issue.number,
+              body: `@${commenter}\n\n构建已停止\n\n已取消：\n${cancelled.join('\n') || '—'}\n\n已结束：\n${completed.join('\n') || '—'}\n\n系统优先普通取消，只有运行仍未停止时才使用强制取消。`,
+            });
