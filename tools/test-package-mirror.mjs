@@ -1,0 +1,211 @@
+#!/usr/bin/env node
+import {
+  mkdtempSync,
+  mkdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { dirname, join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { fileURLToPath } from 'node:url';
+import {
+  applyPackageMirror,
+  candidateMirrorIds,
+  loadPackageMirrorRules,
+} from './package-mirror-engine.mjs';
+
+const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
+const RULES_PATH = join(ROOT, 'config', 'policies', 'package-mirrors.json');
+const ENGINE_PATH = join(ROOT, 'tools', 'package-mirror-engine.mjs');
+const rules = loadPackageMirrorRules(RULES_PATH);
+const testRoot = mkdtempSync(join(tmpdir(), 'weig-package-mirror-'));
+let passed = 0;
+
+function assert(condition, message) {
+  if (!condition) throw new Error(message);
+}
+
+function write(root, relativePath, content) {
+  const path = join(root, ...relativePath.split('/'));
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, content, 'utf8');
+  return path;
+}
+
+function read(root, relativePath) {
+  return readFileSync(join(root, ...relativePath.split('/')), 'utf8');
+}
+
+function fixture(name, {
+  origin = 'https://downloads.openwrt.org',
+  path = 'releases/24.10.5',
+  config = '# CONFIG_USE_APK is not set\n',
+  capability = 'FeedSourcesAppendAPK\nFeedSourcesAppendOPKG\n',
+  adapters = {},
+} = {}) {
+  const root = join(testRoot, name);
+  write(root, 'include/version.mk', `VERSION_REPO:=${origin}/${path}\n`);
+  write(root, '.config', config);
+  write(root, 'package/base-files/Makefile', capability);
+  for (const [relativePath, content] of Object.entries(adapters)) write(root, relativePath, content);
+  return root;
+}
+
+function probeFixture(results, seen = []) {
+  return async (id, urls) => {
+    seen.push(id);
+    const ok = results[id] === true;
+    return {
+      ok,
+      probes: urls.map((url) => ({ url, status: ok ? 200 : 503, ok, fixture: true })),
+    };
+  };
+}
+
+async function run(name, callback) {
+  await callback();
+  passed++;
+  console.log(`  ✓ ${name}`);
+}
+
+try {
+  await run('OpenWrt 24.10 detects OPKG and rewrites the version repository', async () => {
+    const root = fixture('openwrt-opkg');
+    const report = await applyPackageMirror({ root, rules, source: 'OpenWrt', branch: 'openwrt-24.10', requested: 'ustc', probeCandidate: probeFixture({ ustc: true }) });
+    assert(report.effective === 'ustc', '未选择 USTC');
+    assert(report.packageManagers.join(',') === 'opkg', `manager=${report.packageManagers}`);
+    assert(read(root, 'include/version.mk').includes('https://mirrors.ustc.edu.cn/openwrt/releases/24.10.5'), 'OPKG 软件源未被重写');
+  });
+
+  await run('OpenWrt 25.12 detects APK from CONFIG_USE_APK', async () => {
+    const root = fixture('openwrt-apk', {
+      path: 'releases/25.12-SNAPSHOT',
+      config: 'CONFIG_USE_APK=y\nCONFIG_VERSION_REPO="https://downloads.openwrt.org/releases/25.12-SNAPSHOT"\n',
+    });
+    const report = await applyPackageMirror({ root, rules, source: 'OpenWrt', branch: 'openwrt-25.12', requested: 'ustc', probeCandidate: probeFixture({ ustc: true }) });
+    assert(report.packageManagers.join(',') === 'apk', `manager=${report.packageManagers}`);
+    assert(read(root, '.config').includes('https://mirrors.ustc.edu.cn/openwrt/releases/25.12-SNAPSHOT'), 'APK 的 CONFIG_VERSION_REPO 未被重写');
+  });
+
+  await run('ImmortalWrt OPKG and APK branches use the ImmortalWrt mirror family', async () => {
+    for (const [name, branch, apk] of [['immortal-opkg', 'openwrt-24.10', false], ['immortal-apk', 'openwrt-25.12', true]]) {
+      const root = fixture(name, {
+        origin: 'https://downloads.immortalwrt.org',
+        path: apk ? 'releases/25.12-SNAPSHOT' : 'releases/24.10-SNAPSHOT',
+        config: apk ? 'CONFIG_USE_APK=y\n' : '# CONFIG_USE_APK is not set\n',
+      });
+      const report = await applyPackageMirror({ root, rules, source: 'ImmortalWrt', branch, requested: 'pku', probeCandidate: probeFixture({ pku: true }) });
+      assert(report.family === 'immortalwrt', `family=${report.family}`);
+      assert(read(root, 'include/version.mk').includes('https://mirrors.pku.edu.cn/immortalwrt/'), `${name} 使用了错误的镜像族`);
+    }
+  });
+
+  await run('LEDE master follows actual OpenWrt repository data instead of branch-name guessing', async () => {
+    const root = fixture('lede-master', { path: 'releases/24.10.5' });
+    const report = await applyPackageMirror({ root, rules, source: 'lede', branch: 'master', requested: 'ustc', probeCandidate: probeFixture({ ustc: true }) });
+    assert(report.family === 'openwrt', `family=${report.family}`);
+    assert(report.packageManagers.join(',') === 'opkg', `manager=${report.packageManagers}`);
+  });
+
+  await run('Future branch names are handled from source files and configuration', async () => {
+    const root = fixture('future-apk', { path: 'snapshots/targets/future', config: 'CONFIG_USE_APK=y\n' });
+    const report = await applyPackageMirror({ root, rules, source: 'OpenWrt', branch: 'future-26.x-next', requested: 'ustc', probeCandidate: probeFixture({ ustc: true }) });
+    assert(report.packageManagers.join(',') === 'apk', `manager=${report.packageManagers}`);
+    assert(report.branch === 'future-26.x-next', '分支元数据丢失');
+  });
+
+  await run('Explicit APK and OPKG feed templates are reported as a hybrid adapter set', async () => {
+    const root = fixture('hybrid', {
+      config: '# CONFIG_VERSION_REPO is not set\n',
+      adapters: {
+        'package/base-files/files/etc/opkg/distfeeds.conf': 'src/gz base https://downloads.openwrt.org/releases/24.10/packages/x86_64/base\n',
+        'package/base-files/files/etc/apk/repositories.d/distfeeds.list': 'https://downloads.openwrt.org/releases/25.12/packages/x86_64/base/packages.adb\n',
+      },
+    });
+    const report = await applyPackageMirror({ root, rules, source: 'OpenWrt', branch: 'hybrid', requested: 'ustc', probeCandidate: probeFixture({ ustc: true }) });
+    assert(report.packageManagers.join(',') === 'apk,opkg', `manager=${report.packageManagers}`);
+    assert(report.adapters.includes('apk-distfeeds') && report.adapters.includes('opkg-distfeeds'), `adapters=${report.adapters}`);
+  });
+
+  await run('Automatic selection falls back USTC → PKU → source default without blocking', async () => {
+    const root = fixture('auto-pku');
+    const seen = [];
+    const report = await applyPackageMirror({ root, rules, source: 'OpenWrt', branch: 'openwrt-24.10', requested: 'auto', probeCandidate: probeFixture({ ustc: false, pku: true }, seen) });
+    assert(report.effective === 'pku' && report.fallback, JSON.stringify(report));
+    assert(seen.join(',') === 'ustc,pku', `attempts=${seen}`);
+    assert(read(root, 'include/version.mk').includes('mirrors.pku.edu.cn/openwrt'), 'PKU 回退未被写入');
+
+    const root2 = fixture('auto-default');
+    const original = read(root2, 'include/version.mk');
+    const report2 = await applyPackageMirror({ root: root2, rules, source: 'OpenWrt', branch: 'openwrt-24.10', requested: 'auto', probeCandidate: probeFixture({ ustc: false, pku: false }) });
+    assert(report2.effective === 'source-default' && report2.status === 'fallback-source-default', JSON.stringify(report2));
+    assert(read(root2, 'include/version.mk') === original, '探测失败却改动了上游软件源');
+  });
+
+  await run('Manual mirror failure returns directly to source default', async () => {
+    const root = fixture('manual-default');
+    const seen = [];
+    const report = await applyPackageMirror({ root, rules, source: 'OpenWrt', branch: 'openwrt-24.10', requested: 'ustc', probeCandidate: probeFixture({ ustc: false, pku: true }, seen) });
+    assert(report.effective === 'source-default' && report.fallback, JSON.stringify(report));
+    assert(seen.join(',') === 'ustc', `手动请求意外尝试了 ${seen}`);
+  });
+
+  await run('Source-default restores known mirrors, while custom repositories are preserved', async () => {
+    const root = fixture('restore-default', { origin: 'https://mirrors.ustc.edu.cn/openwrt' });
+    const report = await applyPackageMirror({ root, rules, source: 'OpenWrt', branch: 'openwrt-24.10', requested: 'source-default' });
+    assert(report.effective === 'source-default', JSON.stringify(report));
+    assert(read(root, 'include/version.mk').includes('https://downloads.openwrt.org/'), '源默认值未被恢复');
+
+    const custom = fixture('custom-repo', {
+      config: '# CONFIG_USE_APK is not set\nCONFIG_VERSION_REPO="https://packages.example.test/openwrt/custom"\n',
+    });
+    const before = read(custom, 'include/version.mk');
+    const customReport = await applyPackageMirror({ root: custom, rules, source: 'OpenWrt', branch: 'custom', requested: 'ustc', probeCandidate: probeFixture({ ustc: true }) });
+    assert(customReport.effective === 'custom' && customReport.status === 'custom-source-preserved', JSON.stringify(customReport));
+    assert(read(custom, '.config').includes('packages.example.test'), '自定义的 CONFIG_VERSION_REPO 被改动');
+    assert(read(custom, 'include/version.mk') === before, '自定义仓库模式下改动了其他适配器');
+  });
+
+  await run('Missing adapter files keep the source default and still return a report', async () => {
+    const root = join(testRoot, 'no-adapters');
+    mkdirSync(root, { recursive: true });
+    const report = await applyPackageMirror({ root, rules, source: 'OpenWrt', branch: 'unknown', requested: 'auto', probeCandidate: probeFixture({ ustc: false, pku: false }) });
+    assert(report.effective === 'source-default' && report.changedFiles.length === 0, JSON.stringify(report));
+  });
+
+  await run('Candidate policy is canonical and CLI report generation is stable', async () => {
+    assert(candidateMirrorIds(rules, 'auto', 'openwrt').join(',') === 'ustc,pku,source-default', '自动策略已改变');
+    assert(candidateMirrorIds(rules, 'ustc', 'openwrt').join(',') === 'ustc,source-default', '手动策略已改变');
+    const root = fixture('cli-fixture', { path: 'releases/25.12-SNAPSHOT', config: 'CONFIG_USE_APK=y\n' });
+    const probePath = write(root, 'probe-results.json', JSON.stringify({ ustc: true }));
+    const reportPath = join(root, 'package-mirror-report.json');
+    const result = spawnSync(process.execPath, [ENGINE_PATH,
+      '--root', root, '--rules', RULES_PATH, '--source', 'OpenWrt', '--branch', 'openwrt-25.12',
+      '--requested', 'ustc', '--report', reportPath, '--probe-results', probePath,
+    ], { encoding: 'utf8' });
+    assert(result.status === 0, result.stderr || result.stdout);
+    const report = JSON.parse(readFileSync(reportPath, 'utf8'));
+    assert(report.effective === 'ustc' && report.packageManagers.join(',') === 'apk', JSON.stringify(report));
+  });
+
+  await run('Any Catalog source can preserve default/custom repositories without a declared family', async () => {
+    for (const source of ['iStoreOS', 'Lienol', 'future-source']) {
+      const root = fixture(`native-${source}`, { origin: 'https://vendor.example.test/packages' });
+      const before = read(root, 'include/version.mk');
+      const report = await applyPackageMirror({ root, rules, source, requested: 'source-default' });
+      assert(report.effective === 'source-default' && report.changedFiles.length === 0, JSON.stringify(report));
+      assert(read(root, 'include/version.mk') === before, '未知来源的默认值不得被猜测');
+      const auto = await applyPackageMirror({ root, rules, source, requested: 'auto',
+        probeCandidate: () => { throw Error('未映射的来源不得探测猜测的镜像'); } });
+      assert(auto.effective === 'source-default', JSON.stringify(auto));
+    }
+  });
+  console.log(`package mirror matrix: ${passed} scenarios passed`);
+} catch (error) {
+  console.error(`软件包镜像测试矩阵失败：${error.message}`);
+  process.exitCode = 1;
+} finally {
+  rmSync(testRoot, { recursive: true, force: true });
+}
