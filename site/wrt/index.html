@@ -1,0 +1,479 @@
+<!DOCTYPE html>
+<!-- SPDX-FileCopyrightText: 2026 weigefenxiang <weigefenxiang@gmail.com> -->
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<!-- WEIG_THEME_BOOTSTRAP_START -->
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" id="themeColor" content="#f5f6f8">
+<script data-theme-bootstrap>
+(() => {
+  const root = document.documentElement;
+  const media = typeof matchMedia === 'function' ? matchMedia('(prefers-color-scheme: dark)') : null;
+  let currentMode = 'auto';
+  const normalize = (mode) => mode === 'light' || mode === 'dark' ? mode : 'auto';
+  const apply = (mode) => {
+    currentMode = normalize(mode);
+    if (currentMode === 'auto') root.removeAttribute('data-theme');
+    else root.dataset.theme = currentMode;
+    const dark = currentMode === 'dark' || (currentMode === 'auto' && Boolean(media?.matches));
+    root.style.colorScheme = dark ? 'dark' : 'light';
+    root.style.backgroundColor = dark ? '#11151c' : '#f5f6f8';
+    const themeColor = document.getElementById('themeColor');
+    if (themeColor) themeColor.setAttribute('content', dark ? '#11151c' : '#f5f6f8');
+    return currentMode;
+  };
+  globalThis.__WEIG_APPLY_THEME__ = apply;
+  let saved = 'auto';
+  try { saved = localStorage.getItem('wrt_theme') || 'auto'; } catch (error) { /* storage may be unavailable */ }
+  apply(saved);
+  media?.addEventListener?.('change', () => { if (currentMode === 'auto') apply('auto'); });
+})();
+</script>
+<style data-theme-bootstrap>
+html { background: #f5f6f8; color: #1c2430; }
+html[data-theme="dark"] { background: #11151c; color: #e6eaf0; }
+@media (prefers-color-scheme: dark) {
+  html:not([data-theme]) { background: #11151c; color: #e6eaf0; }
+}
+</style>
+<!-- WEIG_THEME_BOOTSTRAP_END -->
+<meta name="description" data-i18n="app.desc" content="Customize OpenWrt firmware online: pick a source tree, tick plugins, build on GitHub Actions, download for free">
+<title data-project-display-name>Wei.G · OpenWrt Firmware Customizer</title>
+<link rel="icon" data-release-href="Wei.G.ico">
+<script>
+(() => {
+  const nonce = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+  const pointerUrl = new URL('data/site-version.json', document.baseURI);
+  const metaUrl = new URL('data/build-meta.json', document.baseURI);
+  pointerUrl.searchParams.set('refresh', nonce);
+  metaUrl.searchParams.set('refresh', nonce);
+  const readJson = async (url, optional = false) => {
+    const response = await fetch(url, { cache: 'no-store' });
+    if (!response.ok) {
+      if (optional && response.status === 404) return null;
+      throw new Error(`HTTP ${response.status}`);
+    }
+    return await response.json();
+  };
+  window.__WEIG_RELEASE_PROMISE__ = Promise.all([readJson(pointerUrl), readJson(metaUrl, true)]).then(([stamp, meta]) => {
+    if (!/^v\d{10}$/.test(String(stamp?.version || '')) || stamp?.timezone !== 'Asia/Shanghai' ||
+        stamp?.hashAlgorithm !== 'sha256' || !/^[a-f0-9]{64}$/.test(String(stamp?.siteSha256 || ''))) {
+      throw new Error('Invalid site release pointer');
+    }
+    const pageUrl = new URL(location.href);
+    if (pageUrl.searchParams.get('r') !== stamp.siteSha256) {
+      pageUrl.searchParams.set('r', stamp.siteSha256);
+      location.replace(pageUrl.href);
+      return new Promise(() => {});
+    }
+    const releaseUrl = (path) => {
+      const url = new URL(path, document.baseURI);
+      url.searchParams.set('r', stamp.siteSha256);
+      return url.href;
+    };
+    const releaseMeta = meta && meta.version === stamp.version && meta.siteSha256 === stamp.siteSha256 &&
+      meta.timezone === stamp.timezone && /^[a-f0-9]{40}$/.test(String(meta.commit || '')) ? meta : null;
+    if (meta && !releaseMeta) throw new Error('Site release metadata does not match its release pointer');
+    window.__WEIG_RELEASE_URL__ = releaseUrl;
+    window.__WEIG_RELEASE__ = Object.freeze({ stamp: Object.freeze(stamp), meta: releaseMeta ? Object.freeze(releaseMeta) : null, siteSha256: stamp.siteSha256 });
+    document.querySelectorAll('[data-release-href]').forEach((node) => { node.href = releaseUrl(node.dataset.releaseHref); });
+    document.querySelectorAll('[data-release-src]').forEach((node) => { node.src = releaseUrl(node.dataset.releaseSrc); });
+    const stylesheet = document.createElement('link');
+    stylesheet.rel = 'stylesheet';
+    stylesheet.href = releaseUrl('app.css');
+    document.head.appendChild(stylesheet);
+    return window.__WEIG_RELEASE__;
+  });
+  window.__WEIG_RELEASE_PROMISE__.catch((error) => {
+    console.error('Release bootstrap failed', error);
+    const show = () => {
+      const banner = document.createElement('div');
+      banner.setAttribute('role', 'alert');
+      banner.style.cssText = 'margin:16px;padding:12px;border:1px solid #dc2626;border-radius:8px;color:#b91c1c;background:#fef2f2;font:14px/1.6 sans-serif';
+      banner.textContent = 'Site release metadata failed to load. Please refresh later.';
+      document.body.prepend(banner);
+    };
+    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', show, { once: true });
+    else show();
+  });
+})();
+</script>
+</head>
+<body>
+<header class="site-header">
+  <div class="wrap header-row">
+    <div class="brand">
+      <img class="brand-icon" data-release-src="Wei.G-favicon_little.png" alt="Wei.G" data-project-short-name-attribute="alt" width="34" height="34">
+      <div>
+        <h1><span class="brand-name" data-project-short-name>Wei.G</span> <span data-i18n="app.title">OpenWrt Firmware Customizer</span></h1>
+        <p class="sub" data-i18n="app.subtitle">Pick your packages, let the cloud build, enjoy a cappuccino, and welcome the open-source era</p>
+      </div>
+    </div>
+    <div class="header-actions">
+      <button class="text-btn" id="helpBtn" type="button" data-i18n="help.btn">Guide</button>
+      <a class="icon-btn" id="repoLink" data-project-repository-link target="_blank" rel="noopener" data-i18n-aria="btn.repo" data-i18n-title="btn.repo">
+        <svg viewBox="0 0 16 16" width="18" height="18" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82a7.42 7.42 0 0 1 4 0c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8z"/></svg>
+      </a>
+      <a class="icon-btn blog-link" data-project-blog-link target="_blank" rel="noopener" data-project-blog-aria aria-label="Blog">
+        <img data-release-src="Wei.G-favicon_little.png" alt="" width="20" height="20">
+      </a>
+    </div>
+  </div>
+</header>
+
+<div class="side-dock" id="sideDock">
+  <button class="icon-btn dock-toggle" id="dockToggle" type="button" aria-label="toggle dock" aria-expanded="true">⚙</button>
+  <div class="dock-items">
+    <select id="langSel" class="lang-sel" aria-label="Language" data-i18n-aria="lang.label"></select>
+    <button class="icon-btn dock-selftest" id="selfTestBtn" type="button" data-i18n="btn.selfTest.short" data-i18n-title="btn.selfTest.title" data-i18n-aria="btn.selfTest.title">Test</button>
+    <button class="icon-btn" id="densityBtn" type="button" data-i18n-title="font.label" data-i18n-aria="font.label" aria-haspopup="dialog" aria-expanded="false" aria-controls="fontPanel">Aa</button>
+    <button class="icon-btn" id="themeBtn" type="button" aria-label="Theme">◐</button>
+  </div>
+</div>
+
+<!-- V11: Aa font-size panel, frosted-glass card, closes on outside click -->
+<div class="font-panel" id="fontPanel" hidden role="dialog" aria-labelledby="fontLabel">
+  <span class="font-title" id="fontLabel" data-i18n="font.label">Font size</span>
+  <div class="font-row">
+    <button type="button" class="icon-btn font-btn" id="fontDec" aria-label="A−">A−</button>
+    <input type="number" id="fontInput" class="font-input" min="14" max="24" step="1" inputmode="numeric" aria-labelledby="fontLabel">
+    <span class="font-unit" aria-hidden="true">px</span>
+    <button type="button" class="icon-btn font-btn" id="fontInc" aria-label="A+">A+</button>
+    <button type="button" class="text-btn font-reset" id="fontReset" data-i18n="font.reset">Reset</button>
+  </div>
+</div>
+
+<div class="risk-bar" id="riskBar" hidden>
+  <div class="wrap risk-row">
+    <div class="risk-text" id="riskText">
+      <strong class="risk-line risk-q0" data-i18n="risk.q0">⚠️Three questions before flashing:</strong>
+      <span class="risk-line risk-q1" data-i18n="risk.q1">① Is this really my router model?</span>
+      <span class="risk-line risk-q2" data-i18n="risk.q2">② Did I choose the correct firmware?</span>
+      <span class="risk-line risk-q3" data-i18n="risk.q3">③ Can I recover it if it bricks?</span>
+      <span class="risk-tail" data-i18n="risk.tail">If you are unsure about any answer, stop now and spare yourself trouble tonight.</span>
+      <span class="risk-disclaimer" data-i18n="risk.disclaimer">Firmware is provided by community enthusiasts. You flash it at your own risk.</span>
+    </div>
+    <button type="button" class="btn risk-ok" id="riskOk" data-i18n="risk.ok">Got it</button>
+  </div>
+</div>
+
+<main class="wrap" id="app">
+  <div class="loading" id="loading">
+    <div class="skeleton"></div><div class="skeleton"></div><div class="skeleton sk-short"></div>
+    <p data-i18n="loading">Loading plugin data…</p>
+  </div>
+
+  <div id="form" hidden>
+    <section class="step device-step" id="deviceStep" data-floating-boundary>
+      <h2><span class="stepnum">①</span> <span data-i18n="step.device">Choose build parameters</span> <span class="hint" data-i18n="step.device.hint"></span>
+        <button class="fold-btn" id="deviceFold" type="button" aria-expanded="true" aria-controls="devicePicker" data-i18n="fold.hide">Hide</button>
+      </h2>
+      <button class="device-summary" id="deviceSummary" type="button" hidden></button>
+      <div id="devicePicker">
+        <div class="target-picker" id="targetPicker">
+          <label class="target-field target-source"><span id="targetSourceLabel">Source</span><select id="targetSource"></select></label>
+          <label class="target-field target-branch"><span id="targetBranchLabel">Branch</span><select id="targetBranch"></select></label>
+          <div class="target-dynamic" id="targetDynamicSelectors"></div>
+          <button class="catalog-load-state" id="catalogLoadState" type="button" hidden disabled>
+            <span class="catalog-load-spinner" aria-hidden="true"></span>
+            <span id="catalogLoadText">Loading Target and menuconfig…</span>
+          </button>
+          <div class="catalog-load-details" id="catalogLoadDetails" hidden>
+            <div class="catalog-load-summary" role="status">
+              <strong id="catalogLoadReasonTitle"></strong>
+              <span id="catalogLoadReasonText"></span>
+            </div>
+            <pre id="catalogLoadDiagnostics"></pre>
+            <div class="catalog-load-actions">
+              <a class="catalog-status-link" id="catalogStatusLink" href="https://www.githubstatus.com/"
+                target="_blank" rel="noopener noreferrer" hidden>GitHub service status</a>
+              <button class="catalog-copy-diagnostics" id="catalogCopyDiagnostics" type="button">Copy diagnostics</button>
+            </div>
+          </div>
+        </div>
+        <div class="catalog-overview-row">
+          <div class="catalog-locator">
+            <input type="search" id="catalogLocator" autocomplete="off" role="combobox" aria-autocomplete="list"
+              aria-controls="catalogLocatorResults" aria-expanded="false" data-floating-dropdown
+              data-floating-min-width="360" data-floating-max-width="920" data-floating-height="390"
+              placeholder="… Subtarget / Target Profile"
+              aria-label="Search Source, Branch, Target System, Subtarget or Target Profile"
+              data-ui-tooltip-body="Search Source, Branch, Target System, Subtarget or Target Profile">
+            <div class="catalog-locator-results" id="catalogLocatorResults" hidden></div>
+          </div>
+          <section class="build-contract" id="buildContract" hidden aria-live="polite">
+            <div class="build-contract-head">
+              <button class="build-contract-toggle" id="buildContractToggle" type="button"
+                aria-expanded="false" aria-controls="buildContractBody">
+                <strong id="buildContractTitle">Current build contract</strong>
+                <span class="build-contract-chevron" aria-hidden="true">⌄</span>
+              </button>
+            </div>
+            <div class="build-contract-body" id="buildContractBody" hidden>
+              <div class="build-contract-grid" id="buildContractGrid"></div>
+              <div class="build-contract-list" id="buildContractProfilePackages"></div>
+              <div class="build-contract-list" id="buildContractSelection"></div>
+            </div>
+          </section>
+          <div class="build-contract-controls" id="buildContractControls" hidden>
+            <div class="menuconfig-filter-control">
+              <button class="menuconfig-filter-trigger" id="menuconfigFilterTrigger" type="button"
+                aria-controls="menuconfigFilterMenu" aria-expanded="false" data-floating-dropdown
+                data-floating-preset="wide-filter" data-floating-min-width="520" data-floating-max-width="760">
+                <span id="menuconfigFilterSummary">Filter</span>
+                <span class="menuconfig-filter-chevron" aria-hidden="true">⌄</span>
+              </button>
+              <div class="menuconfig-filter-menu" id="menuconfigFilterMenu" hidden>
+                <fieldset class="menuconfig-filter-group" id="menuconfigOriginFilter">
+                  <legend id="menuconfigOriginTitle">Origin</legend>
+                  <label><input type="radio" name="menuconfigOrigin" value="all" checked><span>All origins</span></label>
+                  <label><input type="radio" name="menuconfigOrigin" value="user"><span>User selected</span></label>
+                  <label><input type="radio" name="menuconfigOrigin" value="excluded"><span>Explicitly excluded</span></label>
+                  <label><input type="radio" name="menuconfigOrigin" value="default"><span>Upstream defaults</span></label>
+                  <label><input type="radio" name="menuconfigOrigin" value="recommended"><span>Recommended</span></label>
+                  <label><input type="radio" name="menuconfigOrigin" value="dependency"><span>Dependencies</span></label>
+                  <label><input type="radio" name="menuconfigOrigin" value="imported"><span>Imported</span></label>
+                </fieldset>
+                <fieldset class="menuconfig-filter-group menuconfig-display-filter">
+                  <legend id="menuconfigDisplayTitle">Display</legend>
+                  <label><input type="checkbox" id="menuconfigSelectedOnly"><span>Selected only</span></label>
+                  <label><input type="checkbox" id="menuconfigUserSettable"><span>userSettable</span></label>
+                </fieldset>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div class="menuconfig-box" id="menuconfigBox" hidden>
+          <div class="menuconfig-header">
+            <div class="menuconfig-title-group">
+              <button class="menuconfig-toggle" id="menuconfigToggle" type="button" aria-expanded="false" aria-controls="menuconfigBody">
+                <strong>Advanced menuconfig</strong>
+                <span class="hint" id="menuconfigStatus"></span>
+                <span class="menuconfig-chevron" aria-hidden="true">⌄</span>
+              </button>
+              <label class="defconfig-switch menuconfig-defconfig" id="defconfigSwitch">
+                <input type="checkbox" id="defconfigToggle" aria-label="Defconfig">
+                <span id="defconfigLabel">D</span>
+              </label>
+            </div>
+            <div class="menuconfig-search-group">
+              <input type="search" id="menuconfigSearch" placeholder="Search option name / CONFIG symbol" aria-busy="false">
+              <button class="menuconfig-state-help" id="menuconfigStateHelp" type="button">N/M/Y</button>
+            </div>
+          </div>
+          <div id="menuconfigBody" hidden>
+            <div class="menuconfig-overview-row" id="menuconfigOverviewRow" hidden>
+              <button class="menuconfig-selected-toggle" id="menuconfigSelectedToggle" type="button"
+                aria-expanded="false" aria-controls="menuconfigWorkspace" hidden>
+                <span class="menuconfig-selected-label"><strong>Selected options</strong> <small id="menuconfigSelectedCount">0</small></span>
+                <span class="menuconfig-chevron" aria-hidden="true">⌄</span>
+              </button>
+              <div class="import-summary" id="importSummary" hidden>
+                <strong id="importSummaryText"></strong>
+                <button class="text-btn" id="importReset" type="button">Restore uploaded values</button>
+              </div>
+            </div>
+            <div class="import-workspace" id="importWorkspace" hidden>
+              <div class="import-target-card" id="importTargetCard" hidden></div>
+            </div>
+            <div class="menuconfig-workspace" id="menuconfigWorkspace">
+              <div class="menuconfig-workspace-head">
+                <div class="menuconfig-toolbar">
+                  <div class="menuconfig-path-row">
+                    <button class="menuconfig-back" id="menuconfigBack" type="button" hidden>←</button>
+                    <nav class="menuconfig-breadcrumb" id="menuconfigPanelTitle" aria-label="Menu path"></nav>
+                  </div>
+                </div>
+              </div>
+              <div class="menuconfig-scroll" id="menuconfigScroll">
+                <div id="menuconfigContent">
+                  <div class="menuconfig-grid" id="menuconfigGrid"></div>
+                  <div class="menuconfig-panel" id="menuconfigPanel" hidden>
+                    <div id="menuconfigOptions"></div>
+                  </div>
+                  <button class="menuconfig-more" id="menuconfigMore" type="button" hidden tabindex="-1">More</button>
+                </div>
+              </div>
+            </div>
+            <details class="import-unknown" id="importUnknownBox" hidden>
+              <summary id="importUnknownSummary"></summary>
+              <p class="hint" id="importUnknownHint">These items are not in the Catalog, so dependencies are not inferred. Disable writes “is not set”; deleting a line leaves the default to the selected upstream build system.</p>
+              <div class="menuconfig-toolbar">
+                <input type="search" id="importUnknownSearch" placeholder="Search CONFIG symbol">
+                <label><input type="checkbox" id="importUnknownDisabled"> <span id="importUnknownDisabledLabel">Show disabled</span></label>
+              </div>
+              <div id="importUnknownOptions"></div>
+              <button class="menuconfig-more" id="importUnknownMore" type="button" hidden>Show 50 more</button>
+            </details>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="step" id="sourceStep">
+      <h2><span class="stepnum">①</span> <span data-i18n="step.source">Choose source</span> <span class="hint" data-i18n="step.source.hint"></span></h2>
+      <div class="pill-row" id="sourceRow"></div>
+    </section>
+
+    <section class="step" id="versionStep">
+      <h2><span class="stepnum">②</span> <span data-i18n="step.version">Choose version</span> <span class="hint" data-i18n="step.version.hint"></span></h2>
+      <div class="pill-row" id="versionRow"></div>
+    </section>
+
+    <section class="step" id="variantStep">
+      <h2><span class="stepnum">③</span> <span data-i18n="step.variant">Partition variant</span></h2>
+      <div class="pill-row" id="variantRow"></div>
+    </section>
+
+    <section class="step" id="pluginStep">
+      <h2><span class="stepnum">②</span> <span data-i18n="step.plugins">Select plugins</span> <span class="hint" data-i18n="step.plugins.hint"></span></h2>
+      <div class="legend">
+        <span class="lg-item"><span class="lg-box"></span><span data-i18n="legend.ok"></span></span>
+        <span class="lg-item"><span class="lg-box lg-builtin">✓</span><span data-i18n="legend.builtin"></span></span>
+        <span class="lg-item"><span class="lg-box lg-off"></span><span data-i18n="legend.off"></span></span>
+        <label class="adv-toggle" id="advLabel"><input type="checkbox" id="advMode"> <span data-i18n="adv.toggle">Developer mode</span></label>
+        <!-- Grey-plugin gate sits beside Developer mode and appears only while it is enabled -->
+        <label class="adv-grey-toggle" id="advGreyRow" for="advGrey" data-i18n-title="adv.grey.hint" hidden><input type="checkbox" id="advGrey"> <span data-i18n="adv.grey.toggle">Select greyed-out plugins</span></label>
+        <span class="lg-stats" id="availStats"></span>
+      </div>
+      <div class="toolbar">
+        <input type="search" id="searchBox" data-i18n-ph="search.placeholder" data-i18n-aria="search.aria">
+        <label class="hot-only"><input type="checkbox" id="hotOnly"> <span data-i18n="filter.hotOnly">Popular only</span></label>
+      </div>
+      <div id="groups"></div>
+    </section>
+
+    <section class="step" data-floating-boundary>
+      <h2><span class="stepnum">③</span> <span data-i18n="step.submit">Submit settings</span></h2>
+      <div class="submit-primary-fields">
+        <div>
+          <label class="field-label" for="lanipBox" data-i18n="lanip.label"></label>
+          <input type="text" id="lanipBox" value="192.168.1.1" inputmode="decimal" autocapitalize="off" autocorrect="off">
+        </div>
+        <div>
+          <label class="field-label" for="rootpwBox" data-i18n="rootpw.label"></label>
+          <input type="text" id="rootpwBox" maxlength="32" autocapitalize="off" autocorrect="off" autocomplete="off">
+        </div>
+        <div>
+          <label class="field-label" for="tagBox" data-i18n="tag.label"></label>
+          <input type="text" id="tagBox" data-max-code-points="160" data-i18n-ph="tag.placeholder">
+        </div>
+      </div>
+      <p class="hint" data-i18n="lanip.hint"></p>
+      <p class="hint" id="loginInfo"></p>
+      <p class="hint rootpw-warning"><strong data-i18n="rootpw.public">⚠️ Submitted content is public; the password will be public!</strong><span data-i18n="rootpw.hint">Temporary login password; change it immediately after flashing. (Use @empty with lede to clear the default password.)</span></p>
+      <div class="firmware-settings">
+        <label><span data-i18n="fw.timezone">Timezone</span><span class="timezone-combo" id="timezoneCombo"><input type="search" id="timezoneBox" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="timezoneMenu"
+          data-floating-dropdown data-floating-min-width="360" data-floating-max-width="620" data-floating-height="280"
+          autocomplete="off" spellcheck="false"><span class="timezone-menu" id="timezoneMenu" role="listbox" hidden></span></span></label>
+        <label><span data-i18n="fw.theme">Firmware theme</span><select id="fwThemeBox"></select></label>
+        <label><span data-i18n="fw.ntp">NTP servers</span><select id="ntpBox"></select></label>
+        <label><span data-i18n="fw.packageMirror">Package mirror (APK / OPKG)</span><select id="packageMirrorBox"></select></label>
+      </div>
+      <div class="mode-row">
+        <span class="mode-label" data-i18n="mode.label">Build repo:</span>
+        <div class="pill-row" id="modeRow">
+          <button type="button" class="pill pill-active" data-mode="official" data-i18n="mode.official">Official repo</button>
+          <button type="button" class="pill" data-mode="self" data-i18n="mode.self">My own Fork</button>
+        </div>
+      </div>
+      <div class="self-box" id="selfBox" hidden>
+        <label class="field-label" for="ownerBox" data-i18n="owner.label"></label>
+        <input type="text" id="ownerBox" data-i18n-ph="owner.placeholder" autocapitalize="off" autocorrect="off">
+        <p class="hint" id="selfHint"></p>
+      </div>
+    </section>
+  </div>
+</main>
+<div class="ui-tooltip" id="uiTooltip" role="tooltip" hidden>
+  <strong class="ui-tooltip-title" id="uiTooltipTitle" hidden></strong>
+  <div class="ui-tooltip-emphasis" id="uiTooltipEmphasis" hidden></div>
+  <div class="ui-tooltip-body" id="uiTooltipBody" hidden></div>
+</div>
+
+<div class="actionbar" id="actionbar" hidden>
+  <div class="wrap actionbar-row">
+    <div class="stats">
+      <button type="button" class="link-btn" id="selCount" data-i18n-title="bar.selected.title"></button>
+      <div class="cap" id="capBox" data-i18n-title="bar.capacity.title"><div class="cap-fill" id="capFill"></div></div>
+      <button type="button" class="cap-text cap-info" id="capText" disabled></button>
+      <button type="button" class="link-btn" id="sizeRetryBtn" data-i18n="size.summary.retry" hidden></button>
+    </div>
+    <div class="site-version-action build-info" id="buildInfo">
+      <button type="button" class="site-version" id="siteVersion" aria-expanded="false" aria-controls="buildInfoCard">--------</button>
+      <div class="build-info-card" id="buildInfoCard" role="dialog" aria-label="Build Information">
+        <div class="build-info-head">
+          <div class="build-info-title">Build Information</div>
+          <button type="button" class="icon-btn build-info-close" id="buildInfoClose" data-i18n-aria="btn.close">✕</button>
+        </div>
+        <dl>
+          <div><dt>Web Version</dt><dd class="site-version-value">v----------</dd></div>
+          <div><dt>Web Commit</dt><dd><button type="button" class="build-info-commit" id="buildInfoCommit" aria-label="Commit">—</button></dd></div>
+          <div><dt>Catalog Code</dt><dd><button type="button" class="build-info-commit" id="buildInfoCatalogCode" aria-label="Catalog code commit">—</button></dd></div>
+          <div><dt>Catalog Data</dt><dd><button type="button" class="build-info-commit" id="buildInfoCatalogData" aria-label="Catalog data revision">—</button></dd></div>
+          <div><dt>Built</dt><dd id="buildInfoBuilt">—</dd></div>
+        </dl>
+      </div>
+    </div>
+    <div class="actions">
+      <input id="configImport" type="file" accept=".json,.config,.buildinfo,text/plain,application/json" hidden>
+      <button type="button" class="btn" id="importBtn" data-i18n-aria="btn.import"><span class="action-label-full" data-i18n="btn.import">Load config</span><span class="action-label-short" data-i18n="btn.import.short">Load</span></button>
+      <button type="button" class="btn" id="importLogBtn" data-i18n="import.downloadLog" hidden>Download import log</button>
+      <button type="button" class="btn btn-primary" id="submitBtn" data-i18n-aria="btn.submit" disabled aria-disabled="true"><span class="action-label-full" data-i18n="btn.submit">Start cloud build</span><span class="action-label-short" data-i18n="btn.submit.short">Submit</span></button>
+    </div>
+  </div>
+</div>
+
+<footer class="site-footer wrap">
+  <p><span data-i18n="footer.thanksLabel">Acknowledgements:</span>
+     <a href="https://openwrt.org/" target="_blank" rel="noopener">OpenWrt</a> /
+     <a href="https://immortalwrt.org/" target="_blank" rel="noopener">ImmortalWrt</a> /
+     <a href="https://github.com/coolsnowwolf/lede" target="_blank" rel="noopener">Lean</a> /
+     <a data-project-catalog-link target="_blank" rel="noopener" data-i18n="footer.pluginAuthors">all plugin authors</a>
+  </p>
+  <p><span data-i18n="footer.actionsPrefix">Firmware is on the</span>
+     <a id="actionsLink" data-project-actions-link target="_blank" rel="noopener">Actions</a>
+     <span data-i18n="footer.note">page, named by the build tag. Download the artifact at the bottom. This site is static and open source, has no backend, and collects no information.</span>
+  </p>
+  <p><a id="footRepo" data-project-repository-link target="_blank" rel="noopener">GitHub</a> ·
+     <a class="blog-link" data-project-blog-label data-project-blog-link target="_blank" rel="noopener">Blog</a> ·
+     <a data-project-catalog-link target="_blank" rel="noopener">Menuconfig Catalog</a></p>
+</footer>
+
+<div class="modal-mask" id="modal" hidden>
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
+    <div class="modal-head">
+      <h3 id="modalTitle"></h3>
+      <div class="modal-head-actions">
+        <button type="button" class="modal-probe-link" id="modalProbe" hidden></button>
+        <button type="button" class="icon-btn" id="modalClose" data-i18n-aria="btn.close">✕</button>
+      </div>
+    </div>
+    <div class="modal-body" id="modalBody"></div>
+  </div>
+</div>
+
+<div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+
+<noscript><p class="wrap" style="padding:2rem 0">JavaScript is required.</p></noscript>
+<script>
+window.__WEIG_RELEASE_PROMISE__.then(async () => {
+  const [session, components, pageShell] = await Promise.all([
+    import(window.__WEIG_RELEASE_URL__('lib/ui-session-state.js')),
+    import(window.__WEIG_RELEASE_URL__('lib/ui-components.js')),
+    import(window.__WEIG_RELEASE_URL__('lib/page-shell-ui.js')),
+  ]);
+  window.__WEIG_UI_RUNTIME__ = Object.freeze({ session, components, pageShell });
+  const script = document.createElement('script');
+  script.src = window.__WEIG_RELEASE_URL__('app.js');
+  script.async = false;
+  document.body.appendChild(script);
+}).catch((error) => {
+  console.error('Application UI bootstrap failed', error);
+});
+</script>
+</body>
+</html>

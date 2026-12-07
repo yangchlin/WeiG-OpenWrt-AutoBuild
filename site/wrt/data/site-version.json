@@ -1,0 +1,27 @@
+{
+  "version": "v2612072048",
+  "timezone": "Asia/Shanghai",
+  "fingerprint": "82706f785fbe2c0b113afe25e77d86798af72c87e708d3f5dfea8bb7d483ec1d",
+  "siteSha256": "9556541b74caf0c37bc1ba415ec9e313ef4c05345d88173a45e27d0d35943323",
+  "hashAlgorithm": "sha256",
+  "catalogBindings": {
+    "catalog-dev": {
+      "channel": "catalog-dev",
+      "repository": "weigefenxiang/WeiG-OpenWrt-Menuconfig-Catalog",
+      "codeSha": "63ee3cb50d480256b30abd6fa0cde71e2cfd53ed",
+      "assetRef": "930be9ad47bc3d9151269643984335f71ef2b555"
+    },
+    "catalog-staging": {
+      "channel": "catalog-staging",
+      "repository": "weigefenxiang/WeiG-OpenWrt-Menuconfig-Catalog",
+      "codeSha": "a2bffa8061009c481250e49cc068c7e807536db2",
+      "assetRef": "a0894cc10da028bcfed353b409f017a9f93ab46b"
+    },
+    "catalog-main": {
+      "channel": "catalog-main",
+      "repository": "weigefenxiang/WeiG-OpenWrt-Menuconfig-Catalog",
+      "codeSha": "a2bffa8061009c481250e49cc068c7e807536db2",
+      "assetRef": "a0894cc10da028bcfed353b409f017a9f93ab46b"
+    }
+  }
+}

@@ -1,0 +1,87 @@
+{
+  "schema": 2,
+  "presets": [
+    {
+      "id": "auto",
+      "kind": "policy",
+      "label": {
+        "zh-CN": "自动（USTC → PKU → 源码默认）",
+        "en": "Automatic (USTC → PKU → source default)"
+      },
+      "sources": [
+        "ImmortalWrt",
+        "OpenWrt",
+        "hanwckf",
+        "lede"
+      ]
+    },
+    {
+      "id": "source-default",
+      "kind": "default",
+      "label": {
+        "zh-CN": "跟随源码默认",
+        "en": "Follow source default"
+      },
+      "scope": "all-sources",
+      "sources": [
+        "ImmortalWrt",
+        "OpenWrt",
+        "hanwckf",
+        "lede"
+      ]
+    },
+    {
+      "id": "ustc",
+      "kind": "mirror",
+      "label": {
+        "zh-CN": "中科大 USTC（推荐）",
+        "en": "USTC (recommended)"
+      },
+      "sources": [
+        "ImmortalWrt",
+        "OpenWrt",
+        "hanwckf",
+        "lede"
+      ]
+    },
+    {
+      "id": "pku",
+      "kind": "mirror",
+      "label": {
+        "zh-CN": "北大 PKU（备用）",
+        "en": "PKU (backup)"
+      },
+      "sources": [
+        "ImmortalWrt",
+        "OpenWrt",
+        "hanwckf",
+        "lede"
+      ]
+    },
+    {
+      "id": "bfsu",
+      "kind": "mirror",
+      "label": {
+        "zh-CN": "北外 BFSU",
+        "en": "BFSU"
+      },
+      "sources": [
+        "OpenWrt",
+        "lede"
+      ]
+    }
+  ],
+  "aliases": {
+    "official": "source-default"
+  },
+  "policies": {
+    "auto": [
+      "ustc",
+      "pku",
+      "source-default"
+    ],
+    "manualFailure": [
+      "source-default"
+    ]
+  }
+}
